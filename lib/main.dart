@@ -1,9 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:excel/excel.dart' hide Border, BorderStyle;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -94,13 +94,18 @@ class _HomeState extends State<Home> {
   int? activeId;
   Timer? saveT;
   String? dbError;
+  bool matrixReady = false;
+  Set<String>? matrixIds;
+  final TextEditingController idsC = TextEditingController();
+  bool ocrBusy = false;
+  String? ocrMsg;
 
   final ScrollController vA = ScrollController();
   final ScrollController vB = ScrollController();
   final ScrollController hC = ScrollController();
   bool syncing = false;
 
-  static const double nameW = 230, rowH = 32, headH = 100, hoursH = 24, ccW = 34;
+  static const double nameW = 230, rowH = 32, headH = 170, hoursH = 24, ccW = 34;
   static const List<double> infoW = [100, 56, 62, 66, 66, 84, 66];
   static const List<String> infoH = [
     'الرقم الجامعي', 'السنة', 'المعدل', 'المنجزة', 'المسجلة', 'الحالة', 'المتبقي'
@@ -125,6 +130,7 @@ class _HomeState extends State<Home> {
   @override
   void dispose() {
     if (saveT != null) flush();
+    idsC.dispose();
     vA.dispose();
     vB.dispose();
     hC.dispose();
@@ -132,18 +138,6 @@ class _HomeState extends State<Home> {
   }
 
   // ---------- قراءة الملف ----------
-  String cs(Data? d) {
-    final v = d?.value;
-    if (v == null) return '';
-    if (v is DoubleCellValue) {
-      final x = v.value;
-      return x == x.roundToDouble() ? x.toInt().toString() : x.toString();
-    }
-    if (v is TextCellValue) return v.value.toString();
-    if (v is IntCellValue) return v.value.toString();
-    return v.toString();
-  }
-
   int yearNum(String s) {
     final m = RegExp(r'\d+').firstMatch(s);
     return m == null ? 1 : int.parse(m.group(0)!);
@@ -174,13 +168,11 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> loadBytes(List<int> bytes, String name) async {
-    final ex = Excel.decodeBytes(bytes);
-    if (ex.tables.isEmpty) throw 'الملف لا يحتوي أي ورقة.';
-    final rows = ex.tables.values.first.rows;
+    final rows = readXlsx(bytes);
     if (rows.isEmpty) throw 'الملف فارغ.';
     final idx = <String, int>{};
     for (var i = 0; i < rows.first.length; i++) {
-      idx[cs(rows.first[i]).trim().toLowerCase()] = i;
+      idx[rows.first[i].trim().toLowerCase()] = i;
     }
     int? col(String k) => idx[k];
     final cId = col('id'), cCode = col('course num'), cName = col('الاسم');
@@ -190,8 +182,8 @@ class _HomeState extends State<Home> {
     final cCn = col('المساق'), cYear = col('class rank'), cCr = col('cr');
     final cReg = col('sem reg crd'), cPass = col('cum pass crd');
     final cGpa = col('cum gpa'), cSt = col('last app oper'), cMj = col('last_major');
-    String g(List<Data?> r, int? c) =>
-        (c == null || c >= r.length) ? '' : cs(r[c]).trim();
+    String g(List<String> r, int? c) =>
+        (c == null || c >= r.length) ? '' : r[c].trim();
 
     final st = <String, Student>{};
     final cr = <String, Course>{};
@@ -248,6 +240,10 @@ class _HomeState extends State<Home> {
       loaded = true;
       busy = false;
       error = null;
+      matrixReady = false;
+      matrixIds = null;
+      ocrMsg = null;
+      idsC.clear();
     });
   }
 
@@ -259,7 +255,7 @@ class _HomeState extends State<Home> {
       files = st.listFiles();
       final a = st.activeId();
       if (a != null) {
-        activate(a);
+        activateFile(a);
       } else {
         setState(() {});
       }
@@ -302,7 +298,7 @@ class _HomeState extends State<Home> {
     toast('أضيف الملف إلى الأرشيف وتم تنشيطه');
   }
 
-  void activate(int id) {
+  void activateFile(int id) {
     final s = store;
     if (s == null) return;
     if (saveT != null) flush();
@@ -337,7 +333,9 @@ class _HomeState extends State<Home> {
   }
 
   // ---------- بيانات مشتقة ----------
-  List<Student> inMajor() => students.values.where((s) => s.major == major).toList();
+  List<Student> inMajor() => matrixIds != null
+      ? students.values.where((s) => matrixIds!.contains(s.id)).toList()
+      : students.values.where((s) => s.major == major).toList();
 
   List<String> courseCodes(List<Student> list) {
     final set = <String>{};
@@ -345,7 +343,7 @@ class _HomeState extends State<Home> {
       set.addAll(s.rem);
     }
     custom.forEach((c, m) {
-      if (m == major) set.add(c);
+      if (m == major || matrixIds != null) set.add(c);
     });
     return set.toList()..sort();
   }
@@ -678,63 +676,44 @@ class _HomeState extends State<Home> {
     final all = inMajor();
     final codes = courseCodes(all);
     final rows = visible(all);
-    final ex = Excel.createExcel();
-    ex.rename('Sheet1', 'المصفوفة');
-    final m = ex['المصفوفة'];
-    m.appendRow([
-      for (final h in [
+    String nm(String c) {
+      final n = courses[c]?.name ?? '';
+      return n.isEmpty ? c : n;
+    }
+
+    final m = <List<Object?>>[
+      [
         'الرقم الجامعي', 'الاسم', 'السنة', 'المعدل', 'الساعات المنجزة',
-        'الساعات المسجلة', 'الحالة', 'عدد المتبقي'
-      ])
-        TextCellValue(h),
-      for (final c in codes) TextCellValue(c),
-    ]);
+        'الساعات المسجلة', 'الحالة', 'عدد المتبقي',
+        for (final c in codes) nm(c),
+      ],
+    ];
     for (final s in rows) {
-      m.appendRow([
-        TextCellValue(s.id),
-        TextCellValue(s.name),
-        IntCellValue(s.year),
-        DoubleCellValue(s.gpa),
-        IntCellValue(s.pass),
-        IntCellValue(s.reg),
-        TextCellValue(statusLabel(s.status)),
-        IntCellValue(s.rem.length),
-        for (final c in codes)
-          s.rem.contains(c) ? TextCellValue('*') : IntCellValue(1),
+      m.add([
+        s.id, s.name, s.year, s.gpa, s.pass, s.reg, statusLabel(s.status), s.rem.length,
+        for (final c in codes) s.rem.contains(c) ? '*' : 1,
       ]);
     }
-    final o = ex['المتبقي'];
-    o.appendRow([
-      for (final h in [
+    final o = <List<Object?>>[
+      [
         'ID', 'المساق', 'Course Num', 'الاسم', 'Class Rank', 'Cr', 'Sem Reg Crd',
         'Cum Pass Crd', 'Cum Gpa', 'LAST APP OPER', 'LAST_MAJOR'
-      ])
-        TextCellValue(h),
-    ]);
+      ],
+    ];
     for (final s in all) {
       for (final c in (s.rem.toList()..sort())) {
         final k = courses[c] ?? Course('', 0);
-        o.appendRow([
-          TextCellValue(s.id),
-          TextCellValue(k.name),
-          TextCellValue(c),
-          TextCellValue(s.name),
-          TextCellValue('Year ${s.year}'),
-          IntCellValue(k.cr),
-          IntCellValue(s.reg),
-          IntCellValue(s.pass),
-          DoubleCellValue(s.gpa),
-          TextCellValue(s.status),
-          TextCellValue(s.major),
-        ]);
+        o.add([s.id, k.name, c, s.name, 'Year ${s.year}', k.cr, s.reg, s.pass, s.gpa, s.status, s.major]);
       }
     }
-    final cc = ex['المقررات'];
-    cc.appendRow([TextCellValue('رمز المقرر'), TextCellValue('اسم المقرر'), TextCellValue('الساعات')]);
+    final cc = <List<Object?>>[
+      ['رمز المقرر', 'اسم المقرر', 'الساعات'],
+    ];
     for (final c in codes) {
       final k = courses[c] ?? Course('', 0);
-      cc.appendRow([TextCellValue(c), TextCellValue(k.name), IntCellValue(k.cr)]);
+      cc.add([c, k.name, k.cr]);
     }
+    final bytes = buildXlsx({'المصفوفة': m, 'المتبقي': o, 'المقررات': cc});
     final path = await FilePicker.platform.saveFile(
       dialogTitle: 'حفظ المصفوفة',
       fileName: 'remaining-matrix.xlsx',
@@ -742,11 +721,6 @@ class _HomeState extends State<Home> {
       allowedExtensions: ['xlsx'],
     );
     if (path == null) return;
-    final bytes = ex.encode();
-    if (bytes == null) {
-      toast('تعذر إنشاء الملف');
-      return;
-    }
     final out = path.toLowerCase().endsWith('.xlsx') ? path : '$path.xlsx';
     try {
       await File(out).writeAsBytes(bytes);
@@ -760,7 +734,7 @@ class _HomeState extends State<Home> {
     final all = inMajor();
     final codes = courseCodes(all);
     final b = StringBuffer();
-    b.writeln(['الرقم الجامعي', 'الاسم', 'السنة', 'المعدل', 'المنجزة', 'المسجلة', 'المتبقي', ...codes].join('\t'));
+    b.writeln(['الرقم الجامعي', 'الاسم', 'السنة', 'المعدل', 'المنجزة', 'المسجلة', 'المتبقي', ...codes.map((c) => courses[c]?.name ?? c)].join('\t'));
     for (final s in visible(all)) {
       b.writeln([
         s.id, s.name, s.year, s.gpa.toStringAsFixed(2), s.pass, s.reg, s.rem.length,
@@ -797,7 +771,7 @@ class _HomeState extends State<Home> {
         body: TabBarView(
           physics: const NeverScrollableScrollPhysics(),
           children: [
-            !loaded ? welcome() : content(),
+            !loaded ? welcome() : (matrixReady ? content() : selectView()),
             GpaPage(
                 key: ValueKey('g$activeId'),
                 students: students,
@@ -815,10 +789,161 @@ class _HomeState extends State<Home> {
                 activeId: activeId,
                 error: dbError,
                 onAdd: pickFile,
-                onActivate: activate,
+                onActivate: activateFile,
                 onDelete: deleteFile),
           ],
         ),
+      ),
+    );
+  }
+
+  // ---------- اختيار الطلاب من صورة ----------
+  String normDigits(String s) {
+    const a = '٠١٢٣٤٥٦٧٨٩', b = '۰۱۲۳۴۵۶۷۸۹';
+    final sb = StringBuffer();
+    for (final r in s.runes) {
+      final ch = String.fromCharCode(r);
+      final i = a.indexOf(ch), j = b.indexOf(ch);
+      sb.write(i >= 0 ? '$i' : (j >= 0 ? '$j' : ch));
+    }
+    return sb.toString();
+  }
+
+  Future<String> runOcr(String imagePath) async {
+    if (!Platform.isWindows) throw 'قراءة الصور مدعومة على ويندوز فقط.';
+    final dir = await getTemporaryDirectory();
+    final tmpImg = File(pth.join(dir.path, 'ocr_input${pth.extension(imagePath)}'));
+    await File(imagePath).copy(tmpImg.path);
+    final script = File(pth.join(dir.path, 'ocr_remaining_matrix.ps1'));
+    await script.writeAsString(ocrScript);
+    final r = await Process.run(
+      'powershell',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script.path, tmpImg.path],
+      stdoutEncoding: utf8,
+      stderrEncoding: utf8,
+    );
+    if (r.exitCode != 0) {
+      final e = r.stderr.toString().trim();
+      throw e.isEmpty ? 'فشل برنامج قراءة الصور' : e;
+    }
+    return r.stdout.toString();
+  }
+
+  Future<void> pickImage() async {
+    final res = await FilePicker.platform.pickFiles(type: FileType.image);
+    if (res == null || res.files.isEmpty || res.files.first.path == null) return;
+    setState(() {
+      ocrBusy = true;
+      ocrMsg = null;
+    });
+    try {
+      final text = await runOcr(res.files.first.path!);
+      final ids = <String>[];
+      for (final m in RegExp(r'\d{6,12}').allMatches(normDigits(text))) {
+        final v = m.group(0)!;
+        if (!ids.contains(v)) ids.add(v);
+      }
+      final known = ids.where((e) => students.containsKey(e)).toList();
+      final unknown = ids.where((e) => !students.containsKey(e)).toList();
+      idsC.text = known.join('\n');
+      setState(() {
+        ocrBusy = false;
+        ocrMsg = 'تم التعرف على ${known.length} طالب من الصورة'
+            '${unknown.isEmpty ? '' : '، وأرقام غير موجودة في الملف: ${unknown.join('، ')}'}. '
+            'راجع القائمة وعدّلها إن لزم ثم اضغط «توليد المصفوفة».';
+      });
+    } catch (e) {
+      setState(() {
+        ocrBusy = false;
+        ocrMsg = 'تعذرت قراءة الصورة تلقائيًا: $e\nيمكنك كتابة الأرقام الجامعية يدويًا في الخانة أدناه.';
+      });
+    }
+  }
+
+  void generateFromText() {
+    final ids = RegExp(r'[0-9]+')
+        .allMatches(normDigits(idsC.text))
+        .map((m) => m.group(0)!)
+        .toSet();
+    final known = ids.where((e) => students.containsKey(e)).toSet();
+    if (known.isEmpty) {
+      setState(() => ocrMsg = 'لا توجد أرقام جامعية صالحة موجودة في الملف.');
+      return;
+    }
+    final unknown = ids.length - known.length;
+    setState(() {
+      matrixIds = known;
+      matrixReady = true;
+      yearF = null;
+      q = '';
+    });
+    if (unknown > 0) toast('تجاهلت $unknown رقمًا غير موجود في الملف');
+  }
+
+  Widget selectView() {
+    final t = Theme.of(context);
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 700),
+        child: ListView(padding: const EdgeInsets.all(24), children: [
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(22),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                Text('تم تحميل الملف: $fileName (${students.length} طالب)',
+                    style: t.textTheme.titleMedium),
+                const SizedBox(height: 8),
+                const Text(
+                    'لتوليد المصفوفة، ارفع صورة فيها أسماء الطلاب وأرقامهم الجامعية. سأقرأ الأرقام من الصورة وأولّد المصفوفة لهؤلاء الطلاب فقط.'),
+                const SizedBox(height: 16),
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: FilledButton.icon(
+                    onPressed: ocrBusy ? null : pickImage,
+                    icon: ocrBusy
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.image_search),
+                    label: const Text('رفع صورة الطلاب'),
+                  ),
+                ),
+                if (ocrMsg != null)
+                  Padding(padding: const EdgeInsets.only(top: 12), child: Text(ocrMsg!)),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: idsC,
+                  minLines: 4,
+                  maxLines: 10,
+                  decoration: const InputDecoration(
+                    labelText: 'الأرقام الجامعية (رقم في كل سطر) - يمكنك التعديل أو اللصق',
+                    alignLabelWithHint: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Wrap(spacing: 12, runSpacing: 8, children: [
+                  FilledButton.icon(
+                      onPressed: generateFromText,
+                      icon: const Icon(Icons.grid_on),
+                      label: const Text('توليد المصفوفة')),
+                  TextButton(
+                      onPressed: () => setState(() {
+                            matrixIds = null;
+                            matrixReady = true;
+                          }),
+                      child: const Text('أو عرض كل طلاب التخصص')),
+                ]),
+                const SizedBox(height: 8),
+                Text(
+                    'قراءة الصور تعتمد على خاصية التعرف على النص المدمجة في ويندوز. إن لم تنجح، الصق الأرقام في الخانة أعلاه.',
+                    style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.outline)),
+              ]),
+            ),
+          ),
+        ]),
       ),
     );
   }
@@ -878,7 +1003,14 @@ class _HomeState extends State<Home> {
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Wrap(spacing: 10, runSpacing: 10, crossAxisAlignment: WrapCrossAlignment.center, children: [
-          box(
+          OutlinedButton.icon(
+              onPressed: () => setState(() => matrixReady = false),
+              icon: const Icon(Icons.group_outlined),
+              label: Text(matrixIds == null
+                  ? 'اختيار طلاب بصورة'
+                  : 'تغيير الطلاب (${matrixIds!.length})')),
+          if (matrixIds == null)
+            box(
               300,
               DropdownButtonFormField<String>(
                 value: major,
@@ -1021,8 +1153,10 @@ class _HomeState extends State<Home> {
                     alignment: AlignmentDirectional.centerEnd,
                     child: Padding(
                       padding: const EdgeInsets.symmetric(vertical: 6),
-                      child: Text(c,
-                          style: const TextStyle(fontSize: 11, fontFamily: 'Consolas')),
+                      child: Text((courses[c]?.name ?? '').isEmpty ? c : courses[c]!.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 11)),
                     ),
                   ),
                 ),
@@ -1331,6 +1465,338 @@ class Store {
   }
 }
 
+// ---------- قراءة وكتابة xlsx بدون مكتبات خارجية ----------
+
+int _u16(Uint8List d, int o) => d[o] | (d[o + 1] << 8);
+int _u32(Uint8List d, int o) =>
+    d[o] | (d[o + 1] << 8) | (d[o + 2] << 16) | (d[o + 3] << 24);
+
+Map<String, Uint8List> unzip(List<int> input) {
+  final d = input is Uint8List ? input : Uint8List.fromList(input);
+  var e = -1;
+  for (var i = d.length - 22; i >= 0 && i >= d.length - 22 - 65535; i--) {
+    if (_u32(d, i) == 0x06054b50) {
+      e = i;
+      break;
+    }
+  }
+  if (e < 0) throw 'الملف ليس بصيغة xlsx صحيحة.';
+  final count = _u16(d, e + 10);
+  var p = _u32(d, e + 16);
+  final out = <String, Uint8List>{};
+  for (var n = 0; n < count; n++) {
+    if (_u32(d, p) != 0x02014b50) break;
+    final method = _u16(d, p + 10);
+    final csize = _u32(d, p + 20);
+    final nlen = _u16(d, p + 28), xlen = _u16(d, p + 30), clen = _u16(d, p + 32);
+    final lho = _u32(d, p + 42);
+    final name = utf8.decode(d.sublist(p + 46, p + 46 + nlen), allowMalformed: true);
+    p += 46 + nlen + xlen + clen;
+    if (name.endsWith('/')) continue;
+    final lnlen = _u16(d, lho + 26), lxlen = _u16(d, lho + 28);
+    final start = lho + 30 + lnlen + lxlen;
+    final raw = d.sublist(start, start + csize);
+    if (method == 0) {
+      out[name] = raw;
+    } else if (method == 8) {
+      out[name] = Uint8List.fromList(ZLibCodec(raw: true).decode(raw));
+    }
+  }
+  return out;
+}
+
+String _unxml(String s) => s.replaceAllMapped(
+      RegExp(r'&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);'),
+      (m) {
+        final g = m.group(1)!;
+        switch (g) {
+          case 'amp':
+            return '&';
+          case 'lt':
+            return '<';
+          case 'gt':
+            return '>';
+          case 'quot':
+            return '"';
+          case 'apos':
+            return "'";
+        }
+        if (g.startsWith('#x')) return String.fromCharCode(int.parse(g.substring(2), radix: 16));
+        return String.fromCharCode(int.parse(g.substring(1)));
+      },
+    );
+
+/// يقرأ أول ورقة في ملف xlsx ويعيدها كصفوف من النصوص.
+List<List<String>> readXlsx(List<int> bytes) {
+  final files = unzip(bytes);
+  final shared = <String>[];
+  final ss = files['xl/sharedStrings.xml'];
+  if (ss != null) {
+    final x = utf8.decode(ss, allowMalformed: true);
+    final tRe = RegExp(r'<t\b[^>]*>(.*?)</t>', dotAll: true);
+    final phRe = RegExp(r'<rPh\b.*?</rPh>', dotAll: true);
+    for (final m in RegExp(r'<si(?:\s[^>]*)?>(.*?)</si>', dotAll: true).allMatches(x)) {
+      final sb = StringBuffer();
+      for (final t in tRe.allMatches(m.group(1)!.replaceAll(phRe, ''))) {
+        sb.write(_unxml(t.group(1)!));
+      }
+      shared.add(sb.toString());
+    }
+  }
+  String? sheetPath;
+  final wb = files['xl/workbook.xml'], rel = files['xl/_rels/workbook.xml.rels'];
+  if (wb != null && rel != null) {
+    final wx = utf8.decode(wb, allowMalformed: true);
+    final m = RegExp(r'<sheet\b[^>]*?r:id="([^"]+)"').firstMatch(wx);
+    if (m != null) {
+      final rx = utf8.decode(rel, allowMalformed: true);
+      for (final r in RegExp(r'<Relationship\b[^>]*>').allMatches(rx)) {
+        final tag = r.group(0)!;
+        if (tag.contains('Id="${m.group(1)}"')) {
+          final t = RegExp(r'Target="([^"]+)"').firstMatch(tag)?.group(1);
+          if (t != null) sheetPath = t.startsWith('/') ? t.substring(1) : 'xl/$t';
+        }
+      }
+    }
+  }
+  if (sheetPath == null || !files.containsKey(sheetPath)) {
+    final names = files.keys
+        .where((k) => RegExp(r'^xl/worksheets/sheet\d+\.xml$').hasMatch(k))
+        .toList()
+      ..sort();
+    if (names.isEmpty) throw 'الملف لا يحتوي أي ورقة.';
+    sheetPath = names.first;
+  }
+  final x = utf8.decode(files[sheetPath]!, allowMalformed: true);
+  final rows = <List<String>>[];
+  final cellRe = RegExp(r'<c\b([^>]*?)(?:/>|>(.*?)</c>)', dotAll: true);
+  final isRe = RegExp(r'<t\b[^>]*>(.*?)</t>', dotAll: true);
+  final vRe = RegExp(r'<v>(.*?)</v>', dotAll: true);
+  final refRe = RegExp(r'\br="([A-Z]+)\d+"');
+  final typeRe = RegExp(r'\bt="([^"]+)"');
+  for (final rm in RegExp(r'<row\b[^>]*?(?:/>|>(.*?)</row>)', dotAll: true).allMatches(x)) {
+    final body = rm.group(1);
+    final row = <String>[];
+    if (body != null) {
+      for (final cm in cellRe.allMatches(body)) {
+        final attrs = cm.group(1)!;
+        final inner = cm.group(2) ?? '';
+        var col = row.length;
+        final ref = refRe.firstMatch(attrs)?.group(1);
+        if (ref != null) {
+          col = 0;
+          for (final u in ref.codeUnits) {
+            col = col * 26 + (u - 64);
+          }
+          col -= 1;
+        }
+        final type = typeRe.firstMatch(attrs)?.group(1);
+        var v = '';
+        if (type == 'inlineStr') {
+          v = isRe.allMatches(inner).map((t) => _unxml(t.group(1)!)).join();
+        } else {
+          final vm = vRe.firstMatch(inner);
+          if (vm != null) {
+            v = _unxml(vm.group(1)!);
+            if (type == 's') {
+              final i = int.tryParse(v);
+              v = (i != null && i >= 0 && i < shared.length) ? shared[i] : '';
+            } else if (type == null || type == 'n') {
+              final dv = double.tryParse(v);
+              if (dv != null && v.contains(RegExp(r'[eE]'))) {
+                v = dv == dv.roundToDouble() ? dv.toInt().toString() : dv.toString();
+              }
+            }
+          }
+        }
+        while (row.length <= col) {
+          row.add('');
+        }
+        row[col] = v;
+      }
+    }
+    rows.add(row);
+  }
+  return rows;
+}
+
+final List<int> _crcTable = () {
+  final t = List<int>.filled(256, 0);
+  for (var n = 0; n < 256; n++) {
+    var c = n;
+    for (var k = 0; k < 8; k++) {
+      c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1);
+    }
+    t[n] = c;
+  }
+  return t;
+}();
+
+int crc32(List<int> data) {
+  var c = 0xFFFFFFFF;
+  for (final b in data) {
+    c = _crcTable[(c ^ b) & 255] ^ (c >> 8);
+  }
+  return c ^ 0xFFFFFFFF;
+}
+
+Uint8List zipStore(Map<String, List<int>> files) {
+  final out = BytesBuilder();
+  final central = BytesBuilder();
+  var offset = 0;
+  void w16(BytesBuilder b, int v) => b.add([v & 255, (v >> 8) & 255]);
+  void w32(BytesBuilder b, int v) =>
+      b.add([v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >> 24) & 255]);
+  files.forEach((name, data) {
+    final nb = utf8.encode(name);
+    final crc = crc32(data);
+    w32(out, 0x04034b50);
+    w16(out, 20);
+    w16(out, 0x0800);
+    w16(out, 0);
+    w16(out, 0);
+    w16(out, 0x21);
+    w32(out, crc);
+    w32(out, data.length);
+    w32(out, data.length);
+    w16(out, nb.length);
+    w16(out, 0);
+    out.add(nb);
+    out.add(data);
+    w32(central, 0x02014b50);
+    w16(central, 20);
+    w16(central, 20);
+    w16(central, 0x0800);
+    w16(central, 0);
+    w16(central, 0);
+    w16(central, 0x21);
+    w32(central, crc);
+    w32(central, data.length);
+    w32(central, data.length);
+    w16(central, nb.length);
+    w16(central, 0);
+    w16(central, 0);
+    w16(central, 0);
+    w16(central, 0);
+    w32(central, 0);
+    w32(central, offset);
+    central.add(nb);
+    offset += 30 + nb.length + data.length;
+  });
+  final cd = central.toBytes();
+  out.add(cd);
+  w32(out, 0x06054b50);
+  w16(out, 0);
+  w16(out, 0);
+  w16(out, files.length);
+  w16(out, files.length);
+  w32(out, cd.length);
+  w32(out, offset);
+  w16(out, 0);
+  return out.toBytes();
+}
+
+String _colName(int i) {
+  var s = '';
+  var n = i + 1;
+  while (n > 0) {
+    final r = (n - 1) % 26;
+    s = String.fromCharCode(65 + r) + s;
+    n = (n - 1) ~/ 26;
+  }
+  return s;
+}
+
+String _esc(String s) =>
+    s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
+Uint8List buildXlsx(Map<String, List<List<Object?>>> sheets) {
+  const head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  final names = sheets.keys.toList();
+  final files = <String, List<int>>{};
+  final ct = StringBuffer(
+      '$head<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+      '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+      '<Default Extension="xml" ContentType="application/xml"/>'
+      '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>');
+  final wbx = StringBuffer(
+      '$head<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+      'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>');
+  final rels = StringBuffer(
+      '$head<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">');
+  for (var i = 0; i < names.length; i++) {
+    final n = i + 1;
+    ct.write(
+        '<Override PartName="/xl/worksheets/sheet$n.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>');
+    wbx.write('<sheet name="${_esc(names[i])}" sheetId="$n" r:id="rId$n"/>');
+    rels.write(
+        '<Relationship Id="rId$n" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet$n.xml"/>');
+    final sb = StringBuffer(
+        '$head<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<sheetViews><sheetView rightToLeft="1" workbookViewId="0"/></sheetViews><sheetData>');
+    final data = sheets[names[i]]!;
+    for (var r = 0; r < data.length; r++) {
+      sb.write('<row r="${r + 1}">');
+      for (var c = 0; c < data[r].length; c++) {
+        final v = data[r][c];
+        if (v == null) continue;
+        final ref = '${_colName(c)}${r + 1}';
+        if (v is num) {
+          sb.write('<c r="$ref"><v>$v</v></c>');
+        } else {
+          sb.write(
+              '<c r="$ref" t="inlineStr"><is><t xml:space="preserve">${_esc(v.toString())}</t></is></c>');
+        }
+      }
+      sb.write('</row>');
+    }
+    sb.write('</sheetData></worksheet>');
+    files['xl/worksheets/sheet$n.xml'] = utf8.encode(sb.toString());
+  }
+  ct.write('</Types>');
+  wbx.write('</sheets></workbook>');
+  rels.write('</Relationships>');
+  files['[Content_Types].xml'] = utf8.encode(ct.toString());
+  files['_rels/.rels'] = utf8.encode(
+      '$head<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>');
+  files['xl/workbook.xml'] = utf8.encode(wbx.toString());
+  files['xl/_rels/workbook.xml.rels'] = utf8.encode(rels.toString());
+  return zipStore(files);
+}
+
+const String ocrScript = r'''
+param([string]$path)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Storage.StorageFile, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime]
+$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function Await($op, $type) {
+  $m = $asTask.MakeGenericMethod($type)
+  $t = $m.Invoke($null, @($op))
+  $t.Wait(-1) | Out-Null
+  $t.Result
+}
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($path)) ([Windows.Storage.StorageFile])
+$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bmp = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if ($null -eq $engine) {
+  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage((New-Object Windows.Globalization.Language 'en-US'))
+}
+if ($null -eq $engine) { throw 'No OCR language available' }
+$res = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+foreach ($l in $res.Lines) { $l.Text }
+''';
+
 // ---------- أدوات مشتركة ----------
 
 String fmtNum(double v) =>
@@ -1472,16 +1938,26 @@ class _GpaPageState extends State<GpaPage> {
   String? selId;
   final Set<String> picked = {};
   final Map<String, TextEditingController> marks = {};
+  final Map<String, TextEditingController> prevMarks = {};
   final TextEditingController gpaC = TextEditingController();
   final TextEditingController hoursC = TextEditingController();
+
+  void _clearCourseFields() {
+    for (final c in marks.values) {
+      c.dispose();
+    }
+    for (final c in prevMarks.values) {
+      c.dispose();
+    }
+    marks.clear();
+    prevMarks.clear();
+  }
 
   @override
   void dispose() {
     gpaC.dispose();
     hoursC.dispose();
-    for (final c in marks.values) {
-      c.dispose();
-    }
+    _clearCourseFields();
     super.dispose();
   }
 
@@ -1489,10 +1965,7 @@ class _GpaPageState extends State<GpaPage> {
     setState(() {
       selId = id;
       picked.clear();
-      for (final c in marks.values) {
-        c.dispose();
-      }
-      marks.clear();
+      _clearCourseFields();
       gpaC.clear();
       hoursC.clear();
     });
@@ -1506,6 +1979,7 @@ class _GpaPageState extends State<GpaPage> {
       if (on) {
         picked.add(c);
         marks.putIfAbsent(c, () => TextEditingController());
+        prevMarks.putIfAbsent(c, () => TextEditingController());
       } else {
         picked.remove(c);
       }
@@ -1520,7 +1994,7 @@ class _GpaPageState extends State<GpaPage> {
     return Align(
       alignment: Alignment.topCenter,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 940),
+        constraints: const BoxConstraints(maxWidth: 980),
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
@@ -1540,10 +2014,13 @@ class _GpaPageState extends State<GpaPage> {
     final pts = points ?? 0.0;
     final cg = curGpa ?? 0.0;
     final th = totH ?? 0.0;
+    final strict = curGpa != null && curGpa >= 2;
     final rem = s.rem.toList()..sort();
 
     double addH = 0, addP = 0;
+    var retakes = 0;
     final missing = <String>[];
+    final badPrev = <String>[];
     for (final c in picked) {
       final cr = (widget.courses[c]?.cr ?? 0).toDouble();
       final m = parseMark(c);
@@ -1551,18 +2028,49 @@ class _GpaPageState extends State<GpaPage> {
         missing.add(c);
         continue;
       }
-      addH += cr;
-      addP += gradeFor(m).points * cr;
+      final newPts = gradeFor(m).points;
+      final pt = prevMarks[c]?.text.trim() ?? '';
+      if (pt.isEmpty) {
+        // مقرر جديد: تضاف ساعاته ونقاطه
+        addH += cr;
+        addP += newPts * cr;
+      } else {
+        // مقرر معاد: لا تضاف ساعاته، يضاف فرق النقاط فقط
+        final pm = readNum(pt, 0, 100);
+        if (pm == null || (strict && (pm < 50 || pm >= 60))) {
+          badPrev.add(c);
+          continue;
+        }
+        addP += (newPts - gradeFor(pm).points) * cr;
+        retakes++;
+      }
     }
     final inputsOk = points != null;
-    final ready = inputsOk && picked.isNotEmpty && missing.isEmpty;
+    final ready = inputsOk && picked.isNotEmpty && missing.isEmpty && badPrev.isEmpty;
     final newH = th + addH;
     final newGpa = (ready && newH > 0) ? (pts + addP) / newH : 0.0;
 
     String hint() {
       if (!inputsOk) return 'أدخل المعدل الحالي (0 إلى 4) والساعات الكلية أولًا.';
       if (picked.isEmpty) return 'حدد مقررًا واحدًا على الأقل لحساب المعدل الجديد.';
-      return 'أدخل علامة (من 0 إلى 100) للمقررات: ${missing.join('، ')}';
+      if (missing.isNotEmpty) {
+        return 'أدخل العلامة الجديدة (من 0 إلى 100) للمقررات: ${missing.map(nameOf).join('، ')}';
+      }
+      return 'العلامة السابقة غير صالحة للمقررات: ${badPrev.map(nameOf).join('، ')}. '
+          'عندما يكون المعدل 2 فأعلى تُقبل إعادة المقررات التي علامتها بين 50 و59 فقط.';
+    }
+
+    String modeNote() {
+      if (curGpa == null) {
+        return 'اترك «العلامة السابقة» فارغة للمقرر الجديد، وأدخلها للمقرر المُعاد.';
+      }
+      if (curGpa < 2) {
+        return 'المعدل أقل من 2: إن كان الطالب يعيد مقررًا رسب فيه (أقل من 50) فأدخل علامته السابقة؛ '
+            'ساعاته محسوبة أصلًا ضمن الساعات الكلية بنقاط صفر، فتضاف نقاط المقرر الجديدة فقط دون زيادة الساعات. '
+            'وإن كان يعيد مقررًا علامته بين 50 و59 فيضاف فرق النقاط فقط.';
+      }
+      return 'إعادة مقرر علامته السابقة بين 50 و59: أدخل علامته السابقة فيضاف فرق النقاط فقط دون زيادة الساعات. '
+          'اترك الخانة فارغة للمقرر الجديد.';
     }
 
     return [
@@ -1579,7 +2087,7 @@ class _GpaPageState extends State<GpaPage> {
                 controller: gpaC,
                 keyboardType: const TextInputType.numberWithOptions(decimal: true),
                 decoration: const InputDecoration(
-                    labelText: 'المعدل الحالي', border: OutlineInputBorder()),
+                    labelText: 'المعدل الحالي (السابق)', border: OutlineInputBorder()),
                 onChanged: (_) => setState(() {}),
               ),
             ),
@@ -1599,8 +2107,10 @@ class _GpaPageState extends State<GpaPage> {
         ),
       ),
       const SizedBox(height: 10),
-      Text('المقررات المتبقية (${rem.length}) - حدد المقررات وأدخل علامة كل مقرر',
+      Text('المقررات المتبقية (${rem.length}) - حدد المقررات وأدخل العلامات',
           style: t.textTheme.titleSmall),
+      const SizedBox(height: 4),
+      Text(modeNote(), style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
       const SizedBox(height: 6),
       if (rem.isEmpty)
         const Padding(
@@ -1614,15 +2124,17 @@ class _GpaPageState extends State<GpaPage> {
           child: !ready
               ? Text(hint(), style: TextStyle(color: cs.onPrimaryContainer))
               : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text('المعدل الجديد', style: TextStyle(color: cs.onPrimaryContainer)),
+                  Text('المعدل السابق ${fmt(cg)}  ←  المعدل الجديد',
+                      style: TextStyle(color: cs.onPrimaryContainer)),
                   Text(fmt(newGpa),
                       style: t.textTheme.displaySmall?.copyWith(
                           color: cs.onPrimaryContainer, fontWeight: FontWeight.w600)),
                   const SizedBox(height: 6),
                   Text(
-                      'النقاط السابقة ${fmt(pts)} + نقاط المقررات الجديدة ${fmt(addP)} = ${fmt(pts + addP)}\n'
+                      'النقاط السابقة ${fmt(pts)} + صافي نقاط المقررات ${fmt(addP)} = ${fmt(pts + addP)}\n'
                       'الساعات الكلية ${fmtNum(th)} + ساعات المقررات الجديدة ${fmtNum(addH)} = ${fmtNum(newH)}\n'
-                      'التغير عن المعدل الحالي: ${newGpa - cg >= 0 ? '+' : ''}${fmt(newGpa - cg)}',
+                      'مقررات معادة: $retakes (لا تضاف ساعاتها، ويضاف فرق النقاط فقط)\n'
+                      'التغير عن المعدل السابق: ${newGpa - cg >= 0 ? '+' : ''}${fmt(newGpa - cg)}',
                       style: TextStyle(color: cs.onPrimaryContainer, height: 1.6)),
                 ]),
         ),
@@ -1644,12 +2156,19 @@ class _GpaPageState extends State<GpaPage> {
     ];
   }
 
+  String nameOf(String c) {
+    final n = widget.courses[c]?.name ?? '';
+    return n.isEmpty ? c : n;
+  }
+
   Widget _courseRow(ThemeData t, String c) {
     final cs = t.colorScheme;
     final k = widget.courses[c];
     final on = picked.contains(c);
     final m = on ? parseMark(c) : null;
     final g = m == null ? null : gradeFor(m);
+    final pm = on ? readNum(prevMarks[c]?.text ?? '', 0, 100) : null;
+    final pg = pm == null ? null : gradeFor(pm);
     return InkWell(
       onTap: () => setPicked(c, !on),
       child: Padding(
@@ -1658,25 +2177,41 @@ class _GpaPageState extends State<GpaPage> {
           Checkbox(value: on, onChanged: (v) => setPicked(c, v == true)),
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(k?.name.isNotEmpty == true ? k!.name : c),
+              Text(nameOf(c)),
               Text('$c  •  ${k?.cr ?? 0} ساعات',
                   style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
             ]),
           ),
           if (on) ...[
+            if (pg != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: Text(pg.letter, style: TextStyle(color: cs.outline)),
+              ),
+            SizedBox(
+              width: 112,
+              child: TextField(
+                controller: prevMarks[c],
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(
+                    labelText: 'العلامة السابقة', isDense: true, border: OutlineInputBorder()),
+                onChanged: (_) => setState(() {}),
+              ),
+            ),
+            const SizedBox(width: 8),
             if (g != null)
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                child: Text('${g.letter}  (${g.points.toStringAsFixed(2)})',
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: Text('${g.letter} (${g.points.toStringAsFixed(2)})',
                     style: TextStyle(color: cs.primary, fontWeight: FontWeight.w600)),
               ),
             SizedBox(
-              width: 100,
+              width: 112,
               child: TextField(
                 controller: marks[c],
                 keyboardType: const TextInputType.numberWithOptions(decimal: true),
                 decoration: const InputDecoration(
-                    labelText: 'العلامة', isDense: true, border: OutlineInputBorder()),
+                    labelText: 'العلامة الجديدة', isDense: true, border: OutlineInputBorder()),
                 onChanged: (_) => setState(() {}),
               ),
             ),
