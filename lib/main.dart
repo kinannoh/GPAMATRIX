@@ -1,9 +1,18 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:excel/excel.dart' hide Border, BorderStyle;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+import 'package:path/path.dart' as pth;
+import 'package:path_provider/path_provider.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:sqlite3/sqlite3.dart' as sql;
 
 void main() => runApp(const App());
 
@@ -80,6 +89,11 @@ class _HomeState extends State<Home> {
   bool loaded = false;
   String? error;
   bool busy = false;
+  Store? store;
+  List<ArchiveFile> files = [];
+  int? activeId;
+  Timer? saveT;
+  String? dbError;
 
   final ScrollController vA = ScrollController();
   final ScrollController vB = ScrollController();
@@ -97,6 +111,7 @@ class _HomeState extends State<Home> {
     super.initState();
     vA.addListener(() => _sync(vA, vB));
     vB.addListener(() => _sync(vB, vA));
+    initStore();
   }
 
   void _sync(ScrollController a, ScrollController b) {
@@ -109,6 +124,7 @@ class _HomeState extends State<Home> {
 
   @override
   void dispose() {
+    if (saveT != null) flush();
     vA.dispose();
     vB.dispose();
     hC.dispose();
@@ -148,7 +164,7 @@ class _HomeState extends State<Home> {
     await Future<void>.delayed(const Duration(milliseconds: 50));
     try {
       final bytes = f.bytes ?? await File(f.path!).readAsBytes();
-      loadBytes(bytes, f.name);
+      await loadBytes(bytes, f.name);
     } catch (e) {
       setState(() {
         error = 'تعذرت قراءة الملف: $e';
@@ -157,7 +173,7 @@ class _HomeState extends State<Home> {
     }
   }
 
-  void loadBytes(List<int> bytes, String name) {
+  Future<void> loadBytes(List<int> bytes, String name) async {
     final ex = Excel.decodeBytes(bytes);
     if (ex.tables.isEmpty) throw 'الملف لا يحتوي أي ورقة.';
     final rows = ex.tables.values.first.rows;
@@ -204,6 +220,11 @@ class _HomeState extends State<Home> {
       }
     }
     if (st.isEmpty) throw 'لم أجد أي طالب في الملف.';
+    await addToArchive(name, st, cr);
+  }
+
+  void applyData(Map<String, Student> st, Map<String, Course> cr,
+      Map<String, String> cust, String name) {
     final cnt = <String, int>{};
     for (final s in st.values) {
       cnt[s.major] = (cnt[s.major] ?? 0) + 1;
@@ -217,8 +238,10 @@ class _HomeState extends State<Home> {
       courses
         ..clear()
         ..addAll(cr);
-      custom.clear();
-      major = it.isNotEmpty ? it.first : majors.first;
+      custom
+        ..clear()
+        ..addAll(cust);
+      major = majors.isEmpty ? '' : (it.isNotEmpty ? it.first : majors.first);
       yearF = null;
       q = '';
       fileName = name;
@@ -226,6 +249,91 @@ class _HomeState extends State<Home> {
       busy = false;
       error = null;
     });
+  }
+
+  // ---------- الأرشيف (SQLite) ----------
+  Future<void> initStore() async {
+    try {
+      final st = await Store.open();
+      store = st;
+      files = st.listFiles();
+      final a = st.activeId();
+      if (a != null) {
+        activate(a);
+      } else {
+        setState(() {});
+      }
+    } catch (e) {
+      setState(() => dbError = 'تعذر فتح قاعدة البيانات: $e');
+    }
+  }
+
+  void dirty() {
+    if (store == null || activeId == null) return;
+    saveT?.cancel();
+    saveT = Timer(const Duration(milliseconds: 700), flush);
+  }
+
+  void flush() {
+    saveT?.cancel();
+    saveT = null;
+    if (store == null || activeId == null) return;
+    try {
+      store!.saveData(activeId!, students, courses, custom);
+    } catch (e) {
+      toast('تعذر حفظ التعديلات: $e');
+    }
+  }
+
+  Future<void> addToArchive(
+      String name, Map<String, Student> st, Map<String, Course> cr) async {
+    if (store == null) {
+      applyData(st, cr, {}, name);
+      toast('تعذر الحفظ في الأرشيف، الملف في الذاكرة فقط.');
+      return;
+    }
+    if (saveT != null) flush();
+    final id = store!.insertFile(name);
+    store!.saveData(id, st, cr, {});
+    store!.setActive(id);
+    activeId = id;
+    files = store!.listFiles();
+    applyData(st, cr, {}, name);
+    toast('أضيف الملف إلى الأرشيف وتم تنشيطه');
+  }
+
+  void activate(int id) {
+    final s = store;
+    if (s == null) return;
+    if (saveT != null) flush();
+    final d = s.loadData(id);
+    s.setActive(id);
+    activeId = id;
+    files = s.listFiles();
+    final f = files.firstWhere((x) => x.id == id);
+    applyData(d.students, d.courses, d.custom, f.name);
+  }
+
+  void deleteFile(int id) {
+    final s = store;
+    if (s == null) return;
+    if (id == activeId) {
+      saveT?.cancel();
+      saveT = null;
+    }
+    s.deleteFile(id);
+    files = s.listFiles();
+    setState(() {
+      if (id == activeId) {
+        activeId = null;
+        students.clear();
+        courses.clear();
+        custom.clear();
+        loaded = false;
+        fileName = '';
+      }
+    });
+    toast('تم حذف الملف من الأرشيف');
   }
 
   // ---------- بيانات مشتقة ----------
@@ -280,6 +388,7 @@ class _HomeState extends State<Home> {
     setState(() {
       if (!s.rem.remove(code)) s.rem.add(code);
     });
+    dirty();
   }
 
   // ---------- نافذة تعديل الطالب ----------
@@ -426,6 +535,7 @@ class _HomeState extends State<Home> {
                     return;
                   }
                   setState(() => students.remove(s!.id));
+                  dirty();
                   Navigator.pop(ctx);
                   toast('تم حذف الطالب');
                 },
@@ -472,6 +582,7 @@ class _HomeState extends State<Home> {
                   students[nid] = t;
                   major = t.major;
                 });
+                dirty();
                 Navigator.pop(ctx);
                 toast('تم حفظ بيانات الطالب');
               },
@@ -550,6 +661,7 @@ class _HomeState extends State<Home> {
                   courses[c] = Course(n, int.tryParse(cr.text.trim()) ?? 0);
                   custom[c] = major;
                 });
+                dirty();
                 Navigator.pop(ctx);
                 toast('أضيف المقرر $c');
               },
@@ -663,7 +775,7 @@ class _HomeState extends State<Home> {
   @override
   Widget build(BuildContext context) {
     return DefaultTabController(
-      length: 2,
+      length: 4,
       child: Scaffold(
         appBar: AppBar(
           title: const Text('مصفوفة المتبقي'),
@@ -672,12 +784,14 @@ class _HomeState extends State<Home> {
               TextButton.icon(
                   onPressed: busy ? null : pickFile,
                   icon: const Icon(Icons.upload_file),
-                  label: const Text('رفع ملف آخر')),
+                  label: const Text('إضافة ملف جديد')),
             const SizedBox(width: 12),
           ],
           bottom: const TabBar(tabs: [
             Tab(text: 'المصفوفة'),
             Tab(text: 'حساب المعدل'),
+            Tab(text: 'اختيار المواد و PDF'),
+            Tab(text: 'الأرشيف'),
           ]),
         ),
         body: TabBarView(
@@ -685,10 +799,24 @@ class _HomeState extends State<Home> {
           children: [
             !loaded ? welcome() : content(),
             GpaPage(
+                key: ValueKey('g$activeId'),
                 students: students,
                 courses: courses,
                 loaded: loaded,
                 onUpload: pickFile),
+            PickPage(
+                key: ValueKey('p$activeId'),
+                students: students,
+                courses: courses,
+                loaded: loaded,
+                onUpload: pickFile),
+            ArchivePage(
+                files: files,
+                activeId: activeId,
+                error: dbError,
+                onAdd: pickFile,
+                onActivate: activate,
+                onDelete: deleteFile),
           ],
         ),
       ),
@@ -1061,6 +1189,269 @@ Grade gradeFor(double mark) {
   return failGrade;
 }
 
+// ---------- قاعدة البيانات (SQLite) ----------
+
+class ArchiveFile {
+  final int id;
+  final String name;
+  final String addedAt;
+  final int count;
+  final bool active;
+  ArchiveFile(this.id, this.name, this.addedAt, this.count, this.active);
+}
+
+class LoadedData {
+  final Map<String, Student> students;
+  final Map<String, Course> courses;
+  final Map<String, String> custom;
+  LoadedData(this.students, this.courses, this.custom);
+}
+
+class Store {
+  final sql.Database db;
+  Store._(this.db);
+
+  static Future<Store> open() async {
+    final dir = await getApplicationSupportDirectory();
+    await dir.create(recursive: true);
+    final db = sql.sqlite3.open(pth.join(dir.path, 'remaining_matrix.db'));
+    db.execute('''CREATE TABLE IF NOT EXISTS files(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      added_at TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 0)''');
+    db.execute('''CREATE TABLE IF NOT EXISTS students(
+      file_id INTEGER NOT NULL, id TEXT NOT NULL, name TEXT, year INTEGER,
+      reg INTEGER, pass INTEGER, gpa REAL, status TEXT, major TEXT,
+      PRIMARY KEY(file_id, id))''');
+    db.execute('''CREATE TABLE IF NOT EXISTS courses(
+      file_id INTEGER NOT NULL, code TEXT NOT NULL, name TEXT, cr INTEGER,
+      custom_major TEXT, PRIMARY KEY(file_id, code))''');
+    db.execute('''CREATE TABLE IF NOT EXISTS remaining(
+      file_id INTEGER NOT NULL, student_id TEXT NOT NULL, code TEXT NOT NULL,
+      PRIMARY KEY(file_id, student_id, code))''');
+    return Store._(db);
+  }
+
+  List<ArchiveFile> listFiles() {
+    final rs = db.select(
+        'SELECT f.id, f.name, f.added_at, f.active, '
+        '(SELECT COUNT(*) FROM students s WHERE s.file_id = f.id) AS n '
+        'FROM files f ORDER BY f.id DESC');
+    return [
+      for (final r in rs)
+        ArchiveFile(r['id'] as int, r['name'] as String, r['added_at'] as String,
+            r['n'] as int, (r['active'] as int) == 1)
+    ];
+  }
+
+  int? activeId() {
+    final rs = db.select('SELECT id FROM files WHERE active = 1 LIMIT 1');
+    return rs.isEmpty ? null : rs.first['id'] as int;
+  }
+
+  void setActive(int id) {
+    db.execute('UPDATE files SET active = 0');
+    db.execute('UPDATE files SET active = 1 WHERE id = ?', [id]);
+  }
+
+  int insertFile(String name) {
+    db.execute('INSERT INTO files(name, added_at, active) VALUES (?, ?, 0)',
+        [name, DateTime.now().toIso8601String()]);
+    return db.lastInsertRowId;
+  }
+
+  void deleteFile(int id) {
+    for (final t in ['remaining', 'students', 'courses']) {
+      db.execute('DELETE FROM $t WHERE file_id = ?', [id]);
+    }
+    db.execute('DELETE FROM files WHERE id = ?', [id]);
+  }
+
+  void saveData(int fileId, Map<String, Student> st, Map<String, Course> cr,
+      Map<String, String> custom) {
+    db.execute('BEGIN');
+    try {
+      for (final t in ['remaining', 'students', 'courses']) {
+        db.execute('DELETE FROM $t WHERE file_id = ?', [fileId]);
+      }
+      final ps = db.prepare(
+          'INSERT INTO students(file_id,id,name,year,reg,pass,gpa,status,major) VALUES (?,?,?,?,?,?,?,?,?)');
+      final pr = db.prepare(
+          'INSERT INTO remaining(file_id,student_id,code) VALUES (?,?,?)');
+      final pc = db.prepare(
+          'INSERT INTO courses(file_id,code,name,cr,custom_major) VALUES (?,?,?,?,?)');
+      for (final s in st.values) {
+        ps.execute([fileId, s.id, s.name, s.year, s.reg, s.pass, s.gpa, s.status, s.major]);
+        for (final c in s.rem) {
+          pr.execute([fileId, s.id, c]);
+        }
+      }
+      for (final e in cr.entries) {
+        pc.execute([fileId, e.key, e.value.name, e.value.cr, custom[e.key]]);
+      }
+      ps.dispose();
+      pr.dispose();
+      pc.dispose();
+      db.execute('COMMIT');
+    } catch (e) {
+      db.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
+  LoadedData loadData(int fileId) {
+    final st = <String, Student>{};
+    for (final r in db.select('SELECT * FROM students WHERE file_id = ?', [fileId])) {
+      final id = r['id'] as String;
+      st[id] = Student(
+        id: id,
+        name: (r['name'] ?? '') as String,
+        year: (r['year'] ?? 1) as int,
+        reg: (r['reg'] ?? 0) as int,
+        pass: (r['pass'] ?? 0) as int,
+        gpa: ((r['gpa'] ?? 0) as num).toDouble(),
+        status: (r['status'] ?? '') as String,
+        major: (r['major'] ?? '') as String,
+      );
+    }
+    for (final r in db.select(
+        'SELECT student_id, code FROM remaining WHERE file_id = ?', [fileId])) {
+      st[r['student_id'] as String]?.rem.add(r['code'] as String);
+    }
+    final cr = <String, Course>{};
+    final custom = <String, String>{};
+    for (final r in db.select('SELECT * FROM courses WHERE file_id = ?', [fileId])) {
+      final code = r['code'] as String;
+      cr[code] = Course((r['name'] ?? '') as String, (r['cr'] ?? 0) as int);
+      final cm = r['custom_major'];
+      if (cm != null) custom[code] = cm as String;
+    }
+    return LoadedData(st, cr, custom);
+  }
+}
+
+// ---------- أدوات مشتركة ----------
+
+String fmtNum(double v) =>
+    v == v.roundToDouble() ? v.toStringAsFixed(0) : v.toStringAsFixed(1);
+
+double? readNum(String text, double lo, double hi) {
+  final v = double.tryParse(text.trim().replaceAll(',', '.'));
+  if (v == null || v < lo || v > hi) return null;
+  return v;
+}
+
+class StudentSearch extends StatefulWidget {
+  final Map<String, Student> students;
+  final ValueChanged<String> onSelect;
+  const StudentSearch({super.key, required this.students, required this.onSelect});
+  @override
+  State<StudentSearch> createState() => _StudentSearchState();
+}
+
+class _StudentSearchState extends State<StudentSearch> {
+  final TextEditingController qC = TextEditingController();
+  bool showSug = false;
+
+  @override
+  void dispose() {
+    qC.dispose();
+    super.dispose();
+  }
+
+  void pick(String id) {
+    setState(() {
+      qC.text = id;
+      showSug = false;
+    });
+    widget.onSelect(id);
+  }
+
+  void search() {
+    final q = qC.text.trim();
+    if (widget.students.containsKey(q)) {
+      pick(q);
+    } else {
+      setState(() => showSug = true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context);
+    final q = qC.text.trim().toLowerCase();
+    final sug = q.isEmpty
+        ? <Student>[]
+        : widget.students.values
+            .where((s) => s.id.contains(q) || s.name.toLowerCase().contains(q))
+            .take(8)
+            .toList();
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Row(children: [
+        Expanded(
+          child: TextField(
+            controller: qC,
+            decoration: const InputDecoration(
+              labelText: 'الرقم الجامعي (أو جزء من الاسم)',
+              prefixIcon: Icon(Icons.search),
+              border: OutlineInputBorder(),
+            ),
+            onSubmitted: (_) => search(),
+            onChanged: (_) => setState(() => showSug = true),
+          ),
+        ),
+        const SizedBox(width: 10),
+        FilledButton(onPressed: search, child: const Text('بحث')),
+      ]),
+      if (showSug && q.isNotEmpty && sug.isEmpty)
+        Padding(
+          padding: const EdgeInsets.only(top: 12),
+          child: Text('لا يوجد طالب مطابق.', style: TextStyle(color: t.colorScheme.error)),
+        ),
+      if (showSug && sug.isNotEmpty)
+        Card(
+          margin: const EdgeInsets.only(top: 8),
+          child: Column(children: [
+            for (final x in sug)
+              ListTile(
+                dense: true,
+                title: Text(x.name),
+                subtitle: Text('${x.id}  •  ${x.major}'),
+                onTap: () => pick(x.id),
+              ),
+          ]),
+        ),
+    ]);
+  }
+}
+
+Widget needFileView(bool loaded, VoidCallback onUpload) {
+  return Center(
+    child: Column(mainAxisSize: MainAxisSize.min, children: [
+      const Text('ارفع ملف إكسل أو فعّل ملفًا من الأرشيف أولًا.'),
+      const SizedBox(height: 12),
+      FilledButton.icon(
+          onPressed: onUpload,
+          icon: const Icon(Icons.upload_file),
+          label: const Text('إضافة ملف xlsx')),
+    ]),
+  );
+}
+
+Widget studentCard(ThemeData t, Student s) => Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(s.name, style: t.textTheme.titleLarge),
+          Text('${s.id}  •  ${s.major}  •  السنة ${s.year}',
+              style: TextStyle(color: t.colorScheme.outline)),
+        ]),
+      ),
+    );
+
+// ================= صفحة حساب المعدل =================
+
 class GpaPage extends StatefulWidget {
   final Map<String, Student> students;
   final Map<String, Course> courses;
@@ -1078,15 +1469,16 @@ class GpaPage extends StatefulWidget {
 }
 
 class _GpaPageState extends State<GpaPage> {
-  final TextEditingController qC = TextEditingController();
   String? selId;
-  bool showSug = false;
   final Set<String> picked = {};
   final Map<String, TextEditingController> marks = {};
+  final TextEditingController gpaC = TextEditingController();
+  final TextEditingController hoursC = TextEditingController();
 
   @override
   void dispose() {
-    qC.dispose();
+    gpaC.dispose();
+    hoursC.dispose();
     for (final c in marks.values) {
       c.dispose();
     }
@@ -1096,61 +1488,34 @@ class _GpaPageState extends State<GpaPage> {
   void select(String id) {
     setState(() {
       selId = id;
-      showSug = false;
       picked.clear();
       for (final c in marks.values) {
         c.dispose();
       }
       marks.clear();
-      qC.text = id;
+      gpaC.clear();
+      hoursC.clear();
     });
   }
 
-  void search() {
-    final q = qC.text.trim();
-    if (widget.students.containsKey(q)) {
-      select(q);
-    } else {
-      setState(() {
-        showSug = true;
-        selId = null;
-      });
-    }
-  }
-
-  List<Student> suggestions() {
-    final q = qC.text.trim().toLowerCase();
-    if (q.isEmpty) return [];
-    return widget.students.values
-        .where((s) => s.id.contains(q) || s.name.toLowerCase().contains(q))
-        .take(8)
-        .toList();
-  }
-
-  double? parseMark(String code) {
-    final t = marks[code]?.text.trim().replaceAll(',', '.') ?? '';
-    final v = double.tryParse(t);
-    if (v == null || v < 0 || v > 100) return null;
-    return v;
-  }
-
+  double? parseMark(String code) => readNum(marks[code]?.text ?? '', 0, 100);
   String fmt(double v) => v.toStringAsFixed(2);
+
+  void setPicked(String c, bool on) {
+    setState(() {
+      if (on) {
+        picked.add(c);
+        marks.putIfAbsent(c, () => TextEditingController());
+      } else {
+        picked.remove(c);
+      }
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
+    if (!widget.loaded) return needFileView(widget.loaded, widget.onUpload);
     final t = Theme.of(context);
-    if (!widget.loaded) {
-      return Center(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Text('ارفع ملف الإكسل أولًا لتظهر بيانات الطلاب.'),
-          const SizedBox(height: 12),
-          FilledButton.icon(
-              onPressed: widget.onUpload,
-              icon: const Icon(Icons.upload_file),
-              label: const Text('اختيار ملف xlsx')),
-        ]),
-      );
-    }
     final s = selId == null ? null : widget.students[selId];
     return Align(
       alignment: Alignment.topCenter,
@@ -1159,62 +1524,22 @@ class _GpaPageState extends State<GpaPage> {
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
-            Row(children: [
-              Expanded(
-                child: TextField(
-                  controller: qC,
-                  decoration: const InputDecoration(
-                    labelText: 'الرقم الجامعي (أو جزء من الاسم)',
-                    prefixIcon: Icon(Icons.search),
-                    border: OutlineInputBorder(),
-                  ),
-                  onSubmitted: (_) => search(),
-                  onChanged: (_) => setState(() => showSug = true),
-                ),
-              ),
-              const SizedBox(width: 10),
-              FilledButton(onPressed: search, child: const Text('بحث')),
-            ]),
-            if (showSug && s == null) ..._suggestionTiles(t),
-            if (s != null) ..._studentSection(t, s),
+            StudentSearch(students: widget.students, onSelect: select),
+            if (s != null) ..._body(t, s),
           ],
         ),
       ),
     );
   }
 
-  List<Widget> _suggestionTiles(ThemeData t) {
-    final sug = suggestions();
-    if (qC.text.trim().isEmpty) return [];
-    if (sug.isEmpty) {
-      return [
-        Padding(
-          padding: const EdgeInsets.only(top: 14),
-          child: Text('لا يوجد طالب مطابق.',
-              style: TextStyle(color: t.colorScheme.error)),
-        )
-      ];
-    }
-    return [
-      const SizedBox(height: 8),
-      Card(
-        child: Column(children: [
-          for (final x in sug)
-            ListTile(
-              dense: true,
-              title: Text(x.name),
-              subtitle: Text('${x.id}  •  ${x.major}'),
-              onTap: () => select(x.id),
-            ),
-        ]),
-      ),
-    ];
-  }
-
-  List<Widget> _studentSection(ThemeData t, Student s) {
+  List<Widget> _body(ThemeData t, Student s) {
     final cs = t.colorScheme;
-    final totalH = s.pass + s.reg;
-    final points = totalH * s.gpa;
+    final curGpa = readNum(gpaC.text, 0, 4);
+    final totH = readNum(hoursC.text, 0, 1000);
+    final points = (curGpa != null && totH != null) ? curGpa * totH : null;
+    final pts = points ?? 0.0;
+    final cg = curGpa ?? 0.0;
+    final th = totH ?? 0.0;
     final rem = s.rem.toList()..sort();
 
     double addH = 0, addP = 0;
@@ -1229,72 +1554,75 @@ class _GpaPageState extends State<GpaPage> {
       addH += cr;
       addP += gradeFor(m).points * cr;
     }
-    final newH = totalH + addH;
-    final newGpa = newH > 0 ? (points + addP) / newH : 0.0;
-    final ready = picked.isNotEmpty && missing.isEmpty;
+    final inputsOk = points != null;
+    final ready = inputsOk && picked.isNotEmpty && missing.isEmpty;
+    final newH = th + addH;
+    final newGpa = (ready && newH > 0) ? (pts + addP) / newH : 0.0;
 
-    Widget stat(String l, String v) => Padding(
-          padding: const EdgeInsets.only(left: 28, top: 6),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(l, style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
-            Text(v, style: t.textTheme.titleMedium),
-          ]),
-        );
+    String hint() {
+      if (!inputsOk) return 'أدخل المعدل الحالي (0 إلى 4) والساعات الكلية أولًا.';
+      if (picked.isEmpty) return 'حدد مقررًا واحدًا على الأقل لحساب المعدل الجديد.';
+      return 'أدخل علامة (من 0 إلى 100) للمقررات: ${missing.join('، ')}';
+    }
 
     return [
       const SizedBox(height: 14),
+      studentCard(t, s),
+      const SizedBox(height: 10),
       Card(
         child: Padding(
           padding: const EdgeInsets.all(16),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(s.name, style: t.textTheme.titleLarge),
-            Text('${s.id}  •  ${s.major}  •  السنة ${s.year}',
-                style: TextStyle(color: cs.outline)),
-            const SizedBox(height: 6),
-            Wrap(children: [
-              stat('المعدل الحالي', fmt(s.gpa)),
-              stat('الساعات المنجزة', '${s.pass}'),
-              stat('الساعات المسجلة', '${s.reg}'),
-              stat('الساعات الكلية', '$totalH'),
-              stat('النقاط الكلية', fmt(points)),
-            ]),
+          child: Wrap(spacing: 12, runSpacing: 12, crossAxisAlignment: WrapCrossAlignment.center, children: [
+            SizedBox(
+              width: 190,
+              child: TextField(
+                controller: gpaC,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(
+                    labelText: 'المعدل الحالي', border: OutlineInputBorder()),
+                onChanged: (_) => setState(() {}),
+              ),
+            ),
+            SizedBox(
+              width: 190,
+              child: TextField(
+                controller: hoursC,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(
+                    labelText: 'الساعات الكلية', border: OutlineInputBorder()),
+                onChanged: (_) => setState(() {}),
+              ),
+            ),
+            Text(points == null ? 'النقاط الكلية: —' : 'النقاط الكلية: ${fmt(points)}',
+                style: t.textTheme.titleMedium),
           ]),
         ),
       ),
       const SizedBox(height: 10),
-      Text('المقررات المتبقية (${rem.length}) - حدد المقررات التي تريد حسابها وأدخل علامة كل مقرر',
+      Text('المقررات المتبقية (${rem.length}) - حدد المقررات وأدخل علامة كل مقرر',
           style: t.textTheme.titleSmall),
       const SizedBox(height: 6),
       if (rem.isEmpty)
         const Padding(
             padding: EdgeInsets.all(12), child: Text('لا توجد مقررات متبقية لهذا الطالب.')),
-      Card(
-        child: Column(children: [
-          for (final c in rem) _courseRow(t, c),
-        ]),
-      ),
+      Card(child: Column(children: [for (final c in rem) _courseRow(t, c)])),
       const SizedBox(height: 10),
       Card(
         color: cs.primaryContainer,
         child: Padding(
           padding: const EdgeInsets.all(16),
           child: !ready
-              ? Text(
-                  picked.isEmpty
-                      ? 'حدد مقررًا واحدًا على الأقل لحساب المعدل الجديد.'
-                      : 'أدخل علامة (من 0 إلى 100) للمقررات: ${missing.join('، ')}',
-                  style: TextStyle(color: cs.onPrimaryContainer))
+              ? Text(hint(), style: TextStyle(color: cs.onPrimaryContainer))
               : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text('المعدل الجديد',
-                      style: TextStyle(color: cs.onPrimaryContainer)),
+                  Text('المعدل الجديد', style: TextStyle(color: cs.onPrimaryContainer)),
                   Text(fmt(newGpa),
-                      style: t.textTheme.displaySmall
-                          ?.copyWith(color: cs.onPrimaryContainer, fontWeight: FontWeight.w600)),
+                      style: t.textTheme.displaySmall?.copyWith(
+                          color: cs.onPrimaryContainer, fontWeight: FontWeight.w600)),
                   const SizedBox(height: 6),
                   Text(
-                      'النقاط السابقة ${fmt(points)} + نقاط المقررات الجديدة ${fmt(addP)} = ${fmt(points + addP)}\n'
-                      'الساعات الكلية $totalH + ساعات المقررات الجديدة ${addH.toStringAsFixed(0)} = ${newH.toStringAsFixed(0)}\n'
-                      'التغير عن المعدل الحالي: ${newGpa - s.gpa >= 0 ? '+' : ''}${fmt(newGpa - s.gpa)}',
+                      'النقاط السابقة ${fmt(pts)} + نقاط المقررات الجديدة ${fmt(addP)} = ${fmt(pts + addP)}\n'
+                      'الساعات الكلية ${fmtNum(th)} + ساعات المقررات الجديدة ${fmtNum(addH)} = ${fmtNum(newH)}\n'
+                      'التغير عن المعدل الحالي: ${newGpa - cg >= 0 ? '+' : ''}${fmt(newGpa - cg)}',
                       style: TextStyle(color: cs.onPrimaryContainer, height: 1.6)),
                 ]),
         ),
@@ -1323,28 +1651,11 @@ class _GpaPageState extends State<GpaPage> {
     final m = on ? parseMark(c) : null;
     final g = m == null ? null : gradeFor(m);
     return InkWell(
-      onTap: () => setState(() {
-        if (on) {
-          picked.remove(c);
-        } else {
-          picked.add(c);
-          marks.putIfAbsent(c, () => TextEditingController());
-        }
-      }),
+      onTap: () => setPicked(c, !on),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
         child: Row(children: [
-          Checkbox(
-            value: on,
-            onChanged: (v) => setState(() {
-              if (v == true) {
-                picked.add(c);
-                marks.putIfAbsent(c, () => TextEditingController());
-              } else {
-                picked.remove(c);
-              }
-            }),
-          ),
+          Checkbox(value: on, onChanged: (v) => setPicked(c, v == true)),
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text(k?.name.isNotEmpty == true ? k!.name : c),
@@ -1372,6 +1683,362 @@ class _GpaPageState extends State<GpaPage> {
             const SizedBox(width: 8),
           ],
         ]),
+      ),
+    );
+  }
+}
+
+// ================= صفحة اختيار المواد وتصدير PDF =================
+
+Future<Uint8List> renderWidgetPng(
+    BuildContext context, Widget w, Size size, double pixelRatio) async {
+  final key = GlobalKey();
+  final overlay = Overlay.of(context);
+  final entry = OverlayEntry(
+    builder: (_) => Positioned(
+      left: -4000,
+      top: 0,
+      width: size.width,
+      height: size.height,
+      child: RepaintBoundary(
+        key: key,
+        child: Directionality(
+          textDirection: TextDirection.rtl,
+          child: Theme(
+            data: ThemeData.light(),
+            child: Material(color: Colors.white, child: w),
+          ),
+        ),
+      ),
+    ),
+  );
+  overlay.insert(entry);
+  try {
+    await WidgetsBinding.instance.endOfFrame;
+    await WidgetsBinding.instance.endOfFrame;
+    final boundary = key.currentContext!.findRenderObject() as RenderRepaintBoundary;
+    final image = await boundary.toImage(pixelRatio: pixelRatio);
+    final data = await image.toByteData(format: ui.ImageByteFormat.png);
+    return data!.buffer.asUint8List();
+  } finally {
+    entry.remove();
+  }
+}
+
+class PickPage extends StatefulWidget {
+  final Map<String, Student> students;
+  final Map<String, Course> courses;
+  final bool loaded;
+  final VoidCallback onUpload;
+  const PickPage({
+    super.key,
+    required this.students,
+    required this.courses,
+    required this.loaded,
+    required this.onUpload,
+  });
+  @override
+  State<PickPage> createState() => _PickPageState();
+}
+
+class _PickPageState extends State<PickPage> {
+  String? selId;
+  final Set<String> picked = {};
+  bool busy = false;
+
+  void select(String id) => setState(() {
+        selId = id;
+        picked.clear();
+      });
+
+  void toast(String m) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(m)));
+  }
+
+  static const int rowsPerPage = 14;
+
+  Widget pdfPage(Student s, List<String> chunk, int startIdx, int pageNo, int pages) {
+    const black = Colors.black;
+    TextStyle ts({bool bold = false}) => TextStyle(
+        color: black, fontSize: 13, fontWeight: bold ? FontWeight.w700 : FontWeight.w400);
+    Widget cell(String t, {bool head = false}) => Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+          color: head ? const Color(0xFFE6ECEA) : null,
+          alignment: Alignment.center,
+          child: Text(t, textAlign: TextAlign.center, style: ts(bold: head)),
+        );
+    final now = DateTime.now().toString().substring(0, 10);
+    return Container(
+      width: 794,
+      height: 1123,
+      color: Colors.white,
+      padding: const EdgeInsets.all(48),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        if (pageNo == 0) ...[
+          const Text('المواد المختارة للطالب',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: black, fontSize: 22, fontWeight: FontWeight.w700)),
+          const SizedBox(height: 4),
+          Text(now, textAlign: TextAlign.center, style: ts()),
+          const SizedBox(height: 18),
+        ],
+        Table(
+          border: TableBorder.all(color: Colors.black87),
+          defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+          columnWidths: const {
+            0: FixedColumnWidth(100),
+            1: FlexColumnWidth(1.2),
+            2: FixedColumnWidth(92),
+            3: FlexColumnWidth(1.4),
+            4: FixedColumnWidth(48),
+            5: FixedColumnWidth(110),
+          },
+          children: [
+            TableRow(children: [
+              cell('الرقم الجامعي', head: true),
+              cell('الاسم', head: true),
+              cell('رمز المادة', head: true),
+              cell('اسم المادة', head: true),
+              cell('الساعات', head: true),
+              cell('العلامة المتوقعة', head: true),
+            ]),
+            for (final c in chunk)
+              TableRow(children: [
+                cell(s.id),
+                cell(s.name),
+                cell(c),
+                cell(widget.courses[c]?.name ?? ''),
+                cell('${widget.courses[c]?.cr ?? ''}'),
+                cell(''),
+              ]),
+          ],
+        ),
+        const Spacer(),
+        Text('صفحة ${pageNo + 1} من $pages', textAlign: TextAlign.center, style: ts()),
+      ]),
+    );
+  }
+
+  Future<void> exportPdf(Student s, List<String> codes) async {
+    setState(() => busy = true);
+    try {
+      final chunks = <List<String>>[];
+      for (var i = 0; i < codes.length; i += rowsPerPage) {
+        chunks.add(codes.sublist(i, (i + rowsPerPage).clamp(0, codes.length)));
+      }
+      final doc = pw.Document();
+      for (var i = 0; i < chunks.length; i++) {
+        final png = await renderWidgetPng(
+            context, pdfPage(s, chunks[i], i * rowsPerPage, i, chunks.length),
+            const Size(794, 1123), 2.5);
+        final img = pw.MemoryImage(png);
+        doc.addPage(pw.Page(
+          pageFormat: PdfPageFormat.a4,
+          margin: pw.EdgeInsets.zero,
+          build: (pw.Context c) => pw.SizedBox(
+            width: PdfPageFormat.a4.width,
+            height: PdfPageFormat.a4.height,
+            child: pw.Image(img, fit: pw.BoxFit.fill),
+          ),
+        ));
+      }
+      final bytes = await doc.save();
+      final path = await FilePicker.platform.saveFile(
+        dialogTitle: 'حفظ ملف PDF',
+        fileName: 'courses-${s.id}.pdf',
+        type: FileType.custom,
+        allowedExtensions: ['pdf'],
+      );
+      if (path == null) return;
+      final out = path.toLowerCase().endsWith('.pdf') ? path : '$path.pdf';
+      await File(out).writeAsBytes(bytes);
+      if (mounted) toast('تم حفظ الملف: $out');
+    } catch (e) {
+      if (mounted) toast('تعذر إنشاء ملف PDF: $e');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.loaded) return needFileView(widget.loaded, widget.onUpload);
+    final t = Theme.of(context);
+    final cs = t.colorScheme;
+    final s = selId == null ? null : widget.students[selId];
+    final rem = s == null ? <String>[] : (s.rem.toList()..sort());
+    final chosen = rem.where(picked.contains).toList();
+    var hrs = 0;
+    for (final c in chosen) {
+      hrs += widget.courses[c]?.cr ?? 0;
+    }
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 940),
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            StudentSearch(students: widget.students, onSelect: select),
+            if (s != null) ...[
+              const SizedBox(height: 14),
+              studentCard(t, s),
+              const SizedBox(height: 10),
+              Row(children: [
+                Expanded(
+                  child: Text(
+                      'المقررات المتبقية (${rem.length}) - المختار: ${chosen.length} مقرر، $hrs ساعة',
+                      style: t.textTheme.titleSmall),
+                ),
+                TextButton(
+                    onPressed: () => setState(() => picked.addAll(rem)),
+                    child: const Text('تحديد الكل')),
+                TextButton(
+                    onPressed: () => setState(picked.clear), child: const Text('إلغاء التحديد')),
+              ]),
+              if (rem.isEmpty)
+                const Padding(
+                    padding: EdgeInsets.all(12),
+                    child: Text('لا توجد مقررات متبقية لهذا الطالب.')),
+              Card(
+                child: Column(children: [
+                  for (final c in rem)
+                    CheckboxListTile(
+                      value: picked.contains(c),
+                      onChanged: (v) => setState(() {
+                        if (v == true) {
+                          picked.add(c);
+                        } else {
+                          picked.remove(c);
+                        }
+                      }),
+                      title: Text((widget.courses[c]?.name ?? '').isEmpty
+                          ? c
+                          : widget.courses[c]!.name),
+                      subtitle: Text('$c  •  ${widget.courses[c]?.cr ?? 0} ساعات',
+                          style: TextStyle(color: cs.outline)),
+                      controlAffinity: ListTileControlAffinity.leading,
+                      dense: true,
+                    ),
+                ]),
+              ),
+              const SizedBox(height: 12),
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: FilledButton.icon(
+                  onPressed: (chosen.isEmpty || busy) ? null : () => exportPdf(s, chosen),
+                  icon: busy
+                      ? const SizedBox(
+                          width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.picture_as_pdf),
+                  label: const Text('تصدير PDF'),
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                  'يحتوي الملف على جدول فيه الرقم الجامعي والاسم والمواد المختارة (كل مادة في سطر) وعمود «العلامة المتوقعة» فارغ.',
+                  style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ================= صفحة الأرشيف =================
+
+class ArchivePage extends StatefulWidget {
+  final List<ArchiveFile> files;
+  final int? activeId;
+  final String? error;
+  final VoidCallback onAdd;
+  final ValueChanged<int> onActivate;
+  final ValueChanged<int> onDelete;
+  const ArchivePage({
+    super.key,
+    required this.files,
+    required this.activeId,
+    required this.error,
+    required this.onAdd,
+    required this.onActivate,
+    required this.onDelete,
+  });
+  @override
+  State<ArchivePage> createState() => _ArchivePageState();
+}
+
+class _ArchivePageState extends State<ArchivePage> {
+  int? confirmId;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context);
+    final cs = t.colorScheme;
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 840),
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            Row(children: [
+              Expanded(child: Text('أرشيف الملفات', style: t.textTheme.titleLarge)),
+              FilledButton.icon(
+                  onPressed: widget.onAdd,
+                  icon: const Icon(Icons.add),
+                  label: const Text('إضافة ملف جديد')),
+            ]),
+            const SizedBox(height: 6),
+            Text(
+                'تُحفظ الملفات المرفوعة في قاعدة بيانات SQLite على جهازك، فلا تحتاج لرفعها في كل مرة. فعّل أي ملف ليصبح هو المعروض في كل الصفحات.',
+                style: TextStyle(color: cs.outline)),
+            if (widget.error != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: Text(widget.error!, style: TextStyle(color: cs.error)),
+              ),
+            const SizedBox(height: 12),
+            if (widget.files.isEmpty)
+              const Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Center(child: Text('لا توجد ملفات في الأرشيف بعد.'))),
+            for (final f in widget.files)
+              Card(
+                color: f.active ? cs.primaryContainer : null,
+                child: ListTile(
+                  leading: Icon(f.active ? Icons.check_circle : Icons.description_outlined,
+                      color: f.active ? cs.primary : cs.outline),
+                  title: Text(f.name),
+                  subtitle: Text(
+                      'أضيف: ${f.addedAt.substring(0, 16).replaceFirst('T', ' ')}  •  ${f.count} طالب'),
+                  trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                    if (f.active)
+                      const Chip(label: Text('نشط'))
+                    else
+                      FilledButton.tonal(
+                          onPressed: () => widget.onActivate(f.id),
+                          child: const Text('تنشيط')),
+                    const SizedBox(width: 8),
+                    confirmId == f.id
+                        ? TextButton(
+                            style: TextButton.styleFrom(foregroundColor: cs.error),
+                            onPressed: () {
+                              setState(() => confirmId = null);
+                              widget.onDelete(f.id);
+                            },
+                            child: const Text('تأكيد الحذف'))
+                        : IconButton(
+                            tooltip: 'حذف من الأرشيف',
+                            icon: const Icon(Icons.delete_outline),
+                            onPressed: () => setState(() => confirmId = f.id)),
+                  ]),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
