@@ -16,7 +16,11 @@ jobs:
       - run: flutter create --platforms=windows .
       - run: flutter pub get
       - run: flutter build windows --release
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Build installer
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss'
       - uses: actions/upload-artifact@v4
         with:
-          name: RemainingMatrix-windows
-          path: build/windows/x64/runner/Release
+          name: RemainingMatrix-Setup
+          path: installer_out/RemainingMatrix-Setup.exe
