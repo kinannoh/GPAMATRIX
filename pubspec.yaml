@@ -1,0 +1,16 @@
+name: remaining_matrix
+description: مصفوفة المتبقي لطلاب IT
+publish_to: "none"
+version: 1.0.0
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  file_picker: ^8.1.2
+  excel: 4.0.3
+
+flutter:
+  uses-material-design: true
