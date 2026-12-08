@@ -662,19 +662,36 @@ class _HomeState extends State<Home> {
   // ---------- الواجهة ----------
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('مصفوفة المتبقي'),
-        actions: [
-          if (loaded)
-            TextButton.icon(
-                onPressed: busy ? null : pickFile,
-                icon: const Icon(Icons.upload_file),
-                label: const Text('رفع ملف آخر')),
-          const SizedBox(width: 12),
-        ],
+    return DefaultTabController(
+      length: 2,
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('مصفوفة المتبقي'),
+          actions: [
+            if (loaded)
+              TextButton.icon(
+                  onPressed: busy ? null : pickFile,
+                  icon: const Icon(Icons.upload_file),
+                  label: const Text('رفع ملف آخر')),
+            const SizedBox(width: 12),
+          ],
+          bottom: const TabBar(tabs: [
+            Tab(text: 'المصفوفة'),
+            Tab(text: 'حساب المعدل'),
+          ]),
+        ),
+        body: TabBarView(
+          physics: const NeverScrollableScrollPhysics(),
+          children: [
+            !loaded ? welcome() : content(),
+            GpaPage(
+                students: students,
+                courses: courses,
+                loaded: loaded,
+                onUpload: pickFile),
+          ],
+        ),
       ),
-      body: !loaded ? welcome() : content(),
     );
   }
 
@@ -1008,5 +1025,354 @@ class _HomeState extends State<Home> {
         ),
       ),
     ]);
+  }
+}
+
+// ================= صفحة حساب المعدل =================
+
+class Grade {
+  final String letter;
+  final double points;
+  final double min;
+  final String range;
+  const Grade(this.letter, this.points, this.min, this.range);
+}
+
+// جدول العلامات والحروف (من ملف المستخدم). ما دون 50 يعدّ راسبًا بنقاط صفر.
+const List<Grade> grades = [
+  Grade('A+', 4.0, 98, '98-100'),
+  Grade('A', 3.75, 95, '95-97'),
+  Grade('A-', 3.5, 90, '90-94'),
+  Grade('B+', 3.25, 85, '85-89'),
+  Grade('B', 3.0, 80, '80-84'),
+  Grade('B-', 2.75, 75, '75-79'),
+  Grade('C+', 2.5, 70, '70-74'),
+  Grade('C', 2.25, 65, '65-69'),
+  Grade('C-', 2.0, 60, '60-64'),
+  Grade('D+', 1.75, 55, '55-59'),
+  Grade('D', 1.5, 50, '50-54'),
+];
+const Grade failGrade = Grade('F', 0.0, 0, 'أقل من 50');
+
+Grade gradeFor(double mark) {
+  for (final g in grades) {
+    if (mark >= g.min) return g;
+  }
+  return failGrade;
+}
+
+class GpaPage extends StatefulWidget {
+  final Map<String, Student> students;
+  final Map<String, Course> courses;
+  final bool loaded;
+  final VoidCallback onUpload;
+  const GpaPage({
+    super.key,
+    required this.students,
+    required this.courses,
+    required this.loaded,
+    required this.onUpload,
+  });
+  @override
+  State<GpaPage> createState() => _GpaPageState();
+}
+
+class _GpaPageState extends State<GpaPage> {
+  final TextEditingController qC = TextEditingController();
+  String? selId;
+  bool showSug = false;
+  final Set<String> picked = {};
+  final Map<String, TextEditingController> marks = {};
+
+  @override
+  void dispose() {
+    qC.dispose();
+    for (final c in marks.values) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  void select(String id) {
+    setState(() {
+      selId = id;
+      showSug = false;
+      picked.clear();
+      for (final c in marks.values) {
+        c.dispose();
+      }
+      marks.clear();
+      qC.text = id;
+    });
+  }
+
+  void search() {
+    final q = qC.text.trim();
+    if (widget.students.containsKey(q)) {
+      select(q);
+    } else {
+      setState(() {
+        showSug = true;
+        selId = null;
+      });
+    }
+  }
+
+  List<Student> suggestions() {
+    final q = qC.text.trim().toLowerCase();
+    if (q.isEmpty) return [];
+    return widget.students.values
+        .where((s) => s.id.contains(q) || s.name.toLowerCase().contains(q))
+        .take(8)
+        .toList();
+  }
+
+  double? parseMark(String code) {
+    final t = marks[code]?.text.trim().replaceAll(',', '.') ?? '';
+    final v = double.tryParse(t);
+    if (v == null || v < 0 || v > 100) return null;
+    return v;
+  }
+
+  String fmt(double v) => v.toStringAsFixed(2);
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context);
+    if (!widget.loaded) {
+      return Center(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Text('ارفع ملف الإكسل أولًا لتظهر بيانات الطلاب.'),
+          const SizedBox(height: 12),
+          FilledButton.icon(
+              onPressed: widget.onUpload,
+              icon: const Icon(Icons.upload_file),
+              label: const Text('اختيار ملف xlsx')),
+        ]),
+      );
+    }
+    final s = selId == null ? null : widget.students[selId];
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 940),
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            Row(children: [
+              Expanded(
+                child: TextField(
+                  controller: qC,
+                  decoration: const InputDecoration(
+                    labelText: 'الرقم الجامعي (أو جزء من الاسم)',
+                    prefixIcon: Icon(Icons.search),
+                    border: OutlineInputBorder(),
+                  ),
+                  onSubmitted: (_) => search(),
+                  onChanged: (_) => setState(() => showSug = true),
+                ),
+              ),
+              const SizedBox(width: 10),
+              FilledButton(onPressed: search, child: const Text('بحث')),
+            ]),
+            if (showSug && s == null) ..._suggestionTiles(t),
+            if (s != null) ..._studentSection(t, s),
+          ],
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _suggestionTiles(ThemeData t) {
+    final sug = suggestions();
+    if (qC.text.trim().isEmpty) return [];
+    if (sug.isEmpty) {
+      return [
+        Padding(
+          padding: const EdgeInsets.only(top: 14),
+          child: Text('لا يوجد طالب مطابق.',
+              style: TextStyle(color: t.colorScheme.error)),
+        )
+      ];
+    }
+    return [
+      const SizedBox(height: 8),
+      Card(
+        child: Column(children: [
+          for (final x in sug)
+            ListTile(
+              dense: true,
+              title: Text(x.name),
+              subtitle: Text('${x.id}  •  ${x.major}'),
+              onTap: () => select(x.id),
+            ),
+        ]),
+      ),
+    ];
+  }
+
+  List<Widget> _studentSection(ThemeData t, Student s) {
+    final cs = t.colorScheme;
+    final totalH = s.pass + s.reg;
+    final points = totalH * s.gpa;
+    final rem = s.rem.toList()..sort();
+
+    double addH = 0, addP = 0;
+    final missing = <String>[];
+    for (final c in picked) {
+      final cr = (widget.courses[c]?.cr ?? 0).toDouble();
+      final m = parseMark(c);
+      if (m == null) {
+        missing.add(c);
+        continue;
+      }
+      addH += cr;
+      addP += gradeFor(m).points * cr;
+    }
+    final newH = totalH + addH;
+    final newGpa = newH > 0 ? (points + addP) / newH : 0.0;
+    final ready = picked.isNotEmpty && missing.isEmpty;
+
+    Widget stat(String l, String v) => Padding(
+          padding: const EdgeInsets.only(left: 28, top: 6),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(l, style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
+            Text(v, style: t.textTheme.titleMedium),
+          ]),
+        );
+
+    return [
+      const SizedBox(height: 14),
+      Card(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(s.name, style: t.textTheme.titleLarge),
+            Text('${s.id}  •  ${s.major}  •  السنة ${s.year}',
+                style: TextStyle(color: cs.outline)),
+            const SizedBox(height: 6),
+            Wrap(children: [
+              stat('المعدل الحالي', fmt(s.gpa)),
+              stat('الساعات المنجزة', '${s.pass}'),
+              stat('الساعات المسجلة', '${s.reg}'),
+              stat('الساعات الكلية', '$totalH'),
+              stat('النقاط الكلية', fmt(points)),
+            ]),
+          ]),
+        ),
+      ),
+      const SizedBox(height: 10),
+      Text('المقررات المتبقية (${rem.length}) - حدد المقررات التي تريد حسابها وأدخل علامة كل مقرر',
+          style: t.textTheme.titleSmall),
+      const SizedBox(height: 6),
+      if (rem.isEmpty)
+        const Padding(
+            padding: EdgeInsets.all(12), child: Text('لا توجد مقررات متبقية لهذا الطالب.')),
+      Card(
+        child: Column(children: [
+          for (final c in rem) _courseRow(t, c),
+        ]),
+      ),
+      const SizedBox(height: 10),
+      Card(
+        color: cs.primaryContainer,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: !ready
+              ? Text(
+                  picked.isEmpty
+                      ? 'حدد مقررًا واحدًا على الأقل لحساب المعدل الجديد.'
+                      : 'أدخل علامة (من 0 إلى 100) للمقررات: ${missing.join('، ')}',
+                  style: TextStyle(color: cs.onPrimaryContainer))
+              : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text('المعدل الجديد',
+                      style: TextStyle(color: cs.onPrimaryContainer)),
+                  Text(fmt(newGpa),
+                      style: t.textTheme.displaySmall
+                          ?.copyWith(color: cs.onPrimaryContainer, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  Text(
+                      'النقاط السابقة ${fmt(points)} + نقاط المقررات الجديدة ${fmt(addP)} = ${fmt(points + addP)}\n'
+                      'الساعات الكلية $totalH + ساعات المقررات الجديدة ${addH.toStringAsFixed(0)} = ${newH.toStringAsFixed(0)}\n'
+                      'التغير عن المعدل الحالي: ${newGpa - s.gpa >= 0 ? '+' : ''}${fmt(newGpa - s.gpa)}',
+                      style: TextStyle(color: cs.onPrimaryContainer, height: 1.6)),
+                ]),
+        ),
+      ),
+      const SizedBox(height: 10),
+      Card(
+        child: ExpansionTile(
+          title: const Text('جدول العلامات والحروف'),
+          children: [
+            for (final g in [...grades, failGrade])
+              ListTile(
+                dense: true,
+                title: Text('${g.letter}   •   ${g.range}'),
+                trailing: Text(g.points.toStringAsFixed(2)),
+              ),
+          ],
+        ),
+      ),
+    ];
+  }
+
+  Widget _courseRow(ThemeData t, String c) {
+    final cs = t.colorScheme;
+    final k = widget.courses[c];
+    final on = picked.contains(c);
+    final m = on ? parseMark(c) : null;
+    final g = m == null ? null : gradeFor(m);
+    return InkWell(
+      onTap: () => setState(() {
+        if (on) {
+          picked.remove(c);
+        } else {
+          picked.add(c);
+          marks.putIfAbsent(c, () => TextEditingController());
+        }
+      }),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        child: Row(children: [
+          Checkbox(
+            value: on,
+            onChanged: (v) => setState(() {
+              if (v == true) {
+                picked.add(c);
+                marks.putIfAbsent(c, () => TextEditingController());
+              } else {
+                picked.remove(c);
+              }
+            }),
+          ),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(k?.name.isNotEmpty == true ? k!.name : c),
+              Text('$c  •  ${k?.cr ?? 0} ساعات',
+                  style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
+            ]),
+          ),
+          if (on) ...[
+            if (g != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                child: Text('${g.letter}  (${g.points.toStringAsFixed(2)})',
+                    style: TextStyle(color: cs.primary, fontWeight: FontWeight.w600)),
+              ),
+            SizedBox(
+              width: 100,
+              child: TextField(
+                controller: marks[c],
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(
+                    labelText: 'العلامة', isDense: true, border: OutlineInputBorder()),
+                onChanged: (_) => setState(() {}),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
+        ]),
+      ),
+    );
   }
 }
