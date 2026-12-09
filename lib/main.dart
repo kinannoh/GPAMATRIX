@@ -53,7 +53,7 @@ class App extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'مصفوفة المتبقي',
+      title: 'برنامج طلابي',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
@@ -769,7 +769,7 @@ class _HomeState extends State<Home> {
       length: 4,
       child: Scaffold(
         appBar: AppBar(
-          title: const Text('مصفوفة المتبقي'),
+          title: const Text('برنامج طلابي'),
           actions: [
             if (unlocked)
               Padding(
