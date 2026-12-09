@@ -144,6 +144,7 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> pickFile() async {
+    if (!await askPassword()) return;
     final res = await FilePicker.platform.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['xlsx'],
@@ -773,17 +774,16 @@ class _HomeState extends State<Home> {
           children: [
             !loaded ? welcome() : (matrixReady ? content() : selectView()),
             GpaPage(
-                key: ValueKey('g$activeId'),
-                students: students,
+                key: ValueKey('g$activeId-${identityHashCode(matrixIds)}'),
+                students: scoped,
                 courses: courses,
-                loaded: loaded,
-                onUpload: pickFile),
+                ready: loaded && matrixIds != null,
+                universe: universeFor),
             PickPage(
-                key: ValueKey('p$activeId'),
-                students: students,
+                key: ValueKey('p$activeId-${identityHashCode(matrixIds)}'),
+                students: scoped,
                 courses: courses,
-                loaded: loaded,
-                onUpload: pickFile),
+                ready: loaded && matrixIds != null),
             ArchivePage(
                 files: files,
                 activeId: activeId,
@@ -795,6 +795,73 @@ class _HomeState extends State<Home> {
         ),
       ),
     );
+  }
+
+  // الطلاب الذين رُفعت صورتهم فقط
+  Map<String, Student> get scoped => matrixIds == null
+      ? <String, Student>{}
+      : {
+          for (final id in matrixIds!)
+            if (students.containsKey(id)) id: students[id]!
+        };
+
+  List<String> universeFor(String mj) {
+    final set = <String>{};
+    for (final s in students.values) {
+      if (s.major == mj) set.addAll(s.rem);
+    }
+    custom.forEach((c, m) {
+      if (m == mj) set.add(c);
+    });
+    return set.toList()..sort();
+  }
+
+  // ---------- قفل رفع الملف ----------
+  static const String _uploadPassword = '09385935111994';
+
+  Future<bool> askPassword() async {
+    final c = TextEditingController();
+    String? err;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) {
+          void submit() {
+            if (c.text.trim() == _uploadPassword) {
+              Navigator.pop(ctx, true);
+            } else {
+              setS(() => err = 'كلمة المرور غير صحيحة');
+            }
+          }
+
+          return AlertDialog(
+            title: const Text('رفع الملف مقفل'),
+            content: SizedBox(
+              width: 340,
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                const Text('أدخل كلمة المرور لرفع ملف المتبقي.'),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: c,
+                  obscureText: true,
+                  autofocus: true,
+                  decoration: InputDecoration(
+                      labelText: 'كلمة المرور',
+                      border: const OutlineInputBorder(),
+                      errorText: err),
+                  onSubmitted: (_) => submit(),
+                ),
+              ]),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+              FilledButton(onPressed: submit, child: const Text('فتح')),
+            ],
+          );
+        },
+      ),
+    );
+    return ok == true;
   }
 
   // ---------- اختيار الطلاب من صورة ----------
@@ -929,12 +996,6 @@ class _HomeState extends State<Home> {
                       onPressed: generateFromText,
                       icon: const Icon(Icons.grid_on),
                       label: const Text('توليد المصفوفة')),
-                  TextButton(
-                      onPressed: () => setState(() {
-                            matrixIds = null;
-                            matrixReady = true;
-                          }),
-                      child: const Text('أو عرض كل طلاب التخصص')),
                 ]),
                 const SizedBox(height: 8),
                 Text(
@@ -1007,7 +1068,7 @@ class _HomeState extends State<Home> {
               onPressed: () => setState(() => matrixReady = false),
               icon: const Icon(Icons.group_outlined),
               label: Text(matrixIds == null
-                  ? 'اختيار طلاب بصورة'
+                  ? 'رفع صورة الطلاب'
                   : 'تغيير الطلاب (${matrixIds!.length})')),
           if (matrixIds == null)
             box(
@@ -1810,15 +1871,20 @@ double? readNum(String text, double lo, double hi) {
 
 class StudentSearch extends StatefulWidget {
   final Map<String, Student> students;
+  final String? selectedId;
   final ValueChanged<String> onSelect;
-  const StudentSearch({super.key, required this.students, required this.onSelect});
+  const StudentSearch({
+    super.key,
+    required this.students,
+    required this.selectedId,
+    required this.onSelect,
+  });
   @override
   State<StudentSearch> createState() => _StudentSearchState();
 }
 
 class _StudentSearchState extends State<StudentSearch> {
   final TextEditingController qC = TextEditingController();
-  bool showSug = false;
 
   @override
   void dispose() {
@@ -1826,33 +1892,30 @@ class _StudentSearchState extends State<StudentSearch> {
     super.dispose();
   }
 
-  void pick(String id) {
-    setState(() {
-      qC.text = id;
-      showSug = false;
-    });
-    widget.onSelect(id);
+  List<Student> matches() {
+    final q = qC.text.trim().toLowerCase();
+    final list = widget.students.values
+        .where((s) => q.isEmpty || s.id.contains(q) || s.name.toLowerCase().contains(q))
+        .toList();
+    list.sort((a, b) => a.name.compareTo(b.name));
+    return list;
   }
 
   void search() {
     final q = qC.text.trim();
     if (widget.students.containsKey(q)) {
-      pick(q);
-    } else {
-      setState(() => showSug = true);
+      widget.onSelect(q);
+      return;
     }
+    final m = matches();
+    if (m.length == 1) widget.onSelect(m.first.id);
+    setState(() {});
   }
 
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context);
-    final q = qC.text.trim().toLowerCase();
-    final sug = q.isEmpty
-        ? <Student>[]
-        : widget.students.values
-            .where((s) => s.id.contains(q) || s.name.toLowerCase().contains(q))
-            .take(8)
-            .toList();
+    final m = matches();
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Row(children: [
         Expanded(
@@ -1864,44 +1927,55 @@ class _StudentSearchState extends State<StudentSearch> {
               border: OutlineInputBorder(),
             ),
             onSubmitted: (_) => search(),
-            onChanged: (_) => setState(() => showSug = true),
+            onChanged: (_) => setState(() {}),
           ),
         ),
         const SizedBox(width: 10),
         FilledButton(onPressed: search, child: const Text('بحث')),
       ]),
-      if (showSug && q.isNotEmpty && sug.isEmpty)
-        Padding(
-          padding: const EdgeInsets.only(top: 12),
-          child: Text('لا يوجد طالب مطابق.', style: TextStyle(color: t.colorScheme.error)),
-        ),
-      if (showSug && sug.isNotEmpty)
-        Card(
-          margin: const EdgeInsets.only(top: 8),
-          child: Column(children: [
-            for (final x in sug)
-              ListTile(
+      const SizedBox(height: 8),
+      if (widget.students.isEmpty)
+        const Text('لم يتم تحديد طلاب بعد.')
+      else if (m.isEmpty)
+        Text('لا يوجد طالب مطابق ضمن الطلاب المحددين.',
+            style: TextStyle(color: t.colorScheme.error))
+      else
+        Container(
+          height: (m.length * 44.0 + 2).clamp(46.0, 240.0),
+          decoration: BoxDecoration(
+            border: Border.all(color: t.colorScheme.outlineVariant),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: ListView.builder(
+            itemExtent: 44,
+            itemCount: m.length,
+            itemBuilder: (ctx, i) {
+              final x = m[i];
+              return ListTile(
                 dense: true,
-                title: Text(x.name),
-                subtitle: Text('${x.id}  •  ${x.major}'),
-                onTap: () => pick(x.id),
-              ),
-          ]),
+                selected: x.id == widget.selectedId,
+                selectedTileColor: t.colorScheme.primaryContainer,
+                leading: Text(x.id, style: const TextStyle(fontWeight: FontWeight.w600)),
+                title: Text(x.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                onTap: () => widget.onSelect(x.id),
+              );
+            },
+          ),
         ),
     ]);
   }
 }
 
-Widget needFileView(bool loaded, VoidCallback onUpload) {
-  return Center(
-    child: Column(mainAxisSize: MainAxisSize.min, children: [
-      const Text('ارفع ملف إكسل أو فعّل ملفًا من الأرشيف أولًا.'),
-      const SizedBox(height: 12),
-      FilledButton.icon(
-          onPressed: onUpload,
-          icon: const Icon(Icons.upload_file),
-          label: const Text('إضافة ملف xlsx')),
-    ]),
+Widget needImageView() {
+  return const Center(
+    child: Padding(
+      padding: EdgeInsets.all(24),
+      child: Text(
+        'لا يمكن الوصول لبيانات الطلاب قبل رفع صورة الطلاب. افتح تبويب «المصفوفة» وارفع صورة فيها أسماء الطلاب وأرقامهم الجامعية.',
+        textAlign: TextAlign.center,
+      ),
+    ),
   );
 }
 
@@ -1921,14 +1995,14 @@ Widget studentCard(ThemeData t, Student s) => Card(
 class GpaPage extends StatefulWidget {
   final Map<String, Student> students;
   final Map<String, Course> courses;
-  final bool loaded;
-  final VoidCallback onUpload;
+  final bool ready;
+  final List<String> Function(String major) universe;
   const GpaPage({
     super.key,
     required this.students,
     required this.courses,
-    required this.loaded,
-    required this.onUpload,
+    required this.ready,
+    required this.universe,
   });
   @override
   State<GpaPage> createState() => _GpaPageState();
@@ -1988,7 +2062,7 @@ class _GpaPageState extends State<GpaPage> {
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.loaded) return needFileView(widget.loaded, widget.onUpload);
+    if (!widget.ready) return needImageView();
     final t = Theme.of(context);
     final s = selId == null ? null : widget.students[selId];
     return Align(
@@ -1998,7 +2072,7 @@ class _GpaPageState extends State<GpaPage> {
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
-            StudentSearch(students: widget.students, onSelect: select),
+            StudentSearch(students: widget.students, selectedId: selId, onSelect: select),
             if (s != null) ..._body(t, s),
           ],
         ),
@@ -2073,9 +2147,46 @@ class _GpaPageState extends State<GpaPage> {
           'اترك الخانة فارغة للمقرر الجديد.';
     }
 
+    final done = (curGpa != null && curGpa < 2)
+        ? widget.universe(s.major).where((c) => !s.rem.contains(c)).toList()
+        : <String>[];
+    final dark = t.brightness == Brightness.dark;
+    final hiBg = dark ? const Color(0xFF4A3B00) : const Color(0xFFFFE9A8);
+    final hiFg = dark ? const Color(0xFFFFE08A) : const Color(0xFF3D2F00);
+    final hiBorder = dark ? const Color(0xFFFFC107) : const Color(0xFFE0A100);
+
+    final result = Card(
+      color: hiBg,
+      shape: RoundedRectangleBorder(
+        side: BorderSide(color: hiBorder, width: 2),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: !ready
+            ? Text(hint(), style: TextStyle(color: hiFg, fontSize: 15))
+            : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('المعدل السابق ${fmt(cg)}  ←  المعدل الجديد',
+                    style: TextStyle(color: hiFg, fontSize: 15)),
+                Text(fmt(newGpa),
+                    style: t.textTheme.displayMedium
+                        ?.copyWith(color: hiFg, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 8),
+                Text(
+                    'النقاط السابقة ${fmt(pts)} + صافي نقاط المقررات ${fmt(addP)} = ${fmt(pts + addP)}\n'
+                    'الساعات الكلية ${fmtNum(th)} + ساعات المقررات الجديدة ${fmtNum(addH)} = ${fmtNum(newH)}\n'
+                    'مقررات معادة: $retakes (لا تضاف ساعاتها، ويضاف فرق النقاط فقط)\n'
+                    'التغير عن المعدل السابق: ${newGpa - cg >= 0 ? '+' : ''}${fmt(newGpa - cg)}',
+                    style: TextStyle(color: hiFg, height: 1.7, fontSize: 14)),
+              ]),
+      ),
+    );
+
     return [
       const SizedBox(height: 14),
       studentCard(t, s),
+      const SizedBox(height: 10),
+      result,
       const SizedBox(height: 10),
       Card(
         child: Padding(
@@ -2116,29 +2227,13 @@ class _GpaPageState extends State<GpaPage> {
         const Padding(
             padding: EdgeInsets.all(12), child: Text('لا توجد مقررات متبقية لهذا الطالب.')),
       Card(child: Column(children: [for (final c in rem) _courseRow(t, c)])),
-      const SizedBox(height: 10),
-      Card(
-        color: cs.primaryContainer,
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: !ready
-              ? Text(hint(), style: TextStyle(color: cs.onPrimaryContainer))
-              : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text('المعدل السابق ${fmt(cg)}  ←  المعدل الجديد',
-                      style: TextStyle(color: cs.onPrimaryContainer)),
-                  Text(fmt(newGpa),
-                      style: t.textTheme.displaySmall?.copyWith(
-                          color: cs.onPrimaryContainer, fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 6),
-                  Text(
-                      'النقاط السابقة ${fmt(pts)} + صافي نقاط المقررات ${fmt(addP)} = ${fmt(pts + addP)}\n'
-                      'الساعات الكلية ${fmtNum(th)} + ساعات المقررات الجديدة ${fmtNum(addH)} = ${fmtNum(newH)}\n'
-                      'مقررات معادة: $retakes (لا تضاف ساعاتها، ويضاف فرق النقاط فقط)\n'
-                      'التغير عن المعدل السابق: ${newGpa - cg >= 0 ? '+' : ''}${fmt(newGpa - cg)}',
-                      style: TextStyle(color: cs.onPrimaryContainer, height: 1.6)),
-                ]),
-        ),
-      ),
+      if (done.isNotEmpty) ...[
+        const SizedBox(height: 14),
+        Text('المقررات المنجزة (${done.length}) - تظهر لأن المعدل أقل من 2، يمكنك الاختيار منها أيضًا',
+            style: t.textTheme.titleSmall),
+        const SizedBox(height: 6),
+        Card(child: Column(children: [for (final c in done) _courseRow(t, c)])),
+      ],
       const SizedBox(height: 10),
       Card(
         child: ExpansionTile(
@@ -2263,14 +2358,12 @@ Future<Uint8List> renderWidgetPng(
 class PickPage extends StatefulWidget {
   final Map<String, Student> students;
   final Map<String, Course> courses;
-  final bool loaded;
-  final VoidCallback onUpload;
+  final bool ready;
   const PickPage({
     super.key,
     required this.students,
     required this.courses,
-    required this.loaded,
-    required this.onUpload,
+    required this.ready,
   });
   @override
   State<PickPage> createState() => _PickPageState();
@@ -2399,7 +2492,7 @@ class _PickPageState extends State<PickPage> {
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.loaded) return needFileView(widget.loaded, widget.onUpload);
+    if (!widget.ready) return needImageView();
     final t = Theme.of(context);
     final cs = t.colorScheme;
     final s = selId == null ? null : widget.students[selId];
@@ -2416,7 +2509,7 @@ class _PickPageState extends State<PickPage> {
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
-            StudentSearch(students: widget.students, onSelect: select),
+            StudentSearch(students: widget.students, selectedId: selId, onSelect: select),
             if (s != null) ...[
               const SizedBox(height: 14),
               studentCard(t, s),
