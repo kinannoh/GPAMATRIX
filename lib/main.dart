@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:cryptography/cryptography.dart' as cg;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -77,7 +79,7 @@ class Home extends StatefulWidget {
   State<Home> createState() => _HomeState();
 }
 
-class _HomeState extends State<Home> {
+class _HomeState extends State<Home> with WidgetsBindingObserver {
   final Map<String, Student> students = {};
   final Map<String, Course> courses = {};
   final Map<String, String> custom = {}; // مقررات مضافة يدويًا: الرمز -> التخصص
@@ -96,6 +98,7 @@ class _HomeState extends State<Home> {
   String? dbError;
   bool matrixReady = false;
   Set<String>? matrixIds;
+  final Map<String, List<String>> confirmedAll = {};
   final TextEditingController idsC = TextEditingController();
   bool ocrBusy = false;
   DateTime? unlockedUntil;
@@ -117,6 +120,7 @@ class _HomeState extends State<Home> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     vA.addListener(() => _sync(vA, vB));
     vB.addListener(() => _sync(vB, vA));
     initStore();
@@ -131,7 +135,13 @@ class _HomeState extends State<Home> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed && saveT != null) flush();
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     if (saveT != null) flush();
     lockT?.cancel();
     tickT?.cancel();
@@ -222,7 +232,9 @@ class _HomeState extends State<Home> {
   }
 
   void applyData(Map<String, Student> st, Map<String, Course> cr,
-      Map<String, String> cust, String name) {
+      Map<String, String> cust, String name,
+      {Set<String>? sel, Map<String, List<String>>? conf}) {
+    final selOk = sel == null ? <String>{} : sel.where(st.containsKey).toSet();
     final cnt = <String, int>{};
     for (final s in st.values) {
       cnt[s.major] = (cnt[s.major] ?? 0) + 1;
@@ -246,11 +258,82 @@ class _HomeState extends State<Home> {
       loaded = true;
       busy = false;
       error = null;
-      matrixReady = false;
-      matrixIds = null;
+      matrixReady = selOk.isNotEmpty;
+      matrixIds = selOk.isEmpty ? null : selOk;
+      confirmedAll
+        ..clear()
+        ..addAll(conf ?? const <String, List<String>>{});
       ocrMsg = null;
-      idsC.clear();
+      idsC.text = selOk.join('\n');
     });
+  }
+
+  // ---------- حفظ الاختيار والتأكيدات وسجل العمليات ----------
+  void logOp(String action, String details) {
+    try {
+      String? n;
+      if (activeId != null) {
+        for (final f in files) {
+          if (f.id == activeId) n = f.name;
+        }
+      }
+      store?.log(activeId, n, action, details);
+    } catch (_) {}
+  }
+
+  void saveSel() {
+    if (store == null || activeId == null || matrixIds == null) return;
+    try {
+      store!.saveSelection(activeId!, matrixIds!);
+    } catch (e) {
+      toast('تعذر حفظ الطلاب المختارين: $e');
+    }
+  }
+
+  void saveConf() {
+    if (store == null || activeId == null) return;
+    try {
+      store!.saveConfirmed(activeId!, confirmedAll);
+    } catch (e) {
+      toast('تعذر حفظ المواد المؤكدة: $e');
+    }
+  }
+
+  Future<void> showLog() async {
+    final s = store;
+    if (s == null) return;
+    final rows = s.recentLog();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('سجل العمليات (${rows.length})'),
+        content: SizedBox(
+          width: 720,
+          height: 460,
+          child: rows.isEmpty
+              ? const Center(child: Text('لا توجد عمليات مسجلة بعد.'))
+              : ListView.separated(
+                  itemCount: rows.length,
+                  separatorBuilder: (_, __) => const Divider(height: 1),
+                  itemBuilder: (_, i) {
+                    final r = rows[i];
+                    final ts = r['ts']!;
+                    final when = ts.length >= 19 ? ts.substring(0, 19).replaceFirst('T', ' ') : ts;
+                    return ListTile(
+                      dense: true,
+                      title: Text(r['action']!),
+                      subtitle: Text(
+                          '${r['details']!}${r['file']!.isEmpty ? '' : '\nالملف: ${r['file']}'}'),
+                      trailing: Text(when, style: const TextStyle(fontSize: 11)),
+                    );
+                  },
+                ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إغلاق')),
+        ],
+      ),
+    );
   }
 
   // ---------- الأرشيف (SQLite) ----------
@@ -272,7 +355,7 @@ class _HomeState extends State<Home> {
       files = st.listFiles();
       final a = st.activeId();
       if (a != null) {
-        activateFile(a);
+        activateFile(a, log: false);
       } else {
         setState(() {});
       }
@@ -284,7 +367,7 @@ class _HomeState extends State<Home> {
   void dirty() {
     if (store == null || activeId == null) return;
     saveT?.cancel();
-    saveT = Timer(const Duration(milliseconds: 700), flush);
+    saveT = Timer(const Duration(milliseconds: 400), flush);
   }
 
   void flush() {
@@ -312,10 +395,11 @@ class _HomeState extends State<Home> {
     activeId = id;
     files = store!.listFiles();
     applyData(st, cr, {}, name);
+    logOp('إضافة ملف إلى الأرشيف', '$name (${st.length} طالب)');
     toast('أضيف الملف إلى الأرشيف وتم تنشيطه');
   }
 
-  void activateFile(int id) {
+  void activateFile(int id, {bool log = true}) {
     final s = store;
     if (s == null) return;
     if (saveT != null) flush();
@@ -324,7 +408,9 @@ class _HomeState extends State<Home> {
     activeId = id;
     files = s.listFiles();
     final f = files.firstWhere((x) => x.id == id);
-    applyData(d.students, d.courses, d.custom, f.name);
+    applyData(d.students, d.courses, d.custom, f.name,
+        sel: s.loadSelection(id), conf: s.loadConfirmed(id));
+    if (log) logOp('تنشيط ملف', f.name);
   }
 
   void deleteFile(int id) {
@@ -334,6 +420,10 @@ class _HomeState extends State<Home> {
       saveT?.cancel();
       saveT = null;
     }
+    final delName = files.where((x) => x.id == id).map((x) => x.name).join();
+    try {
+      s.log(id, delName, 'حذف ملف من الأرشيف', delName);
+    } catch (_) {}
     s.deleteFile(id);
     files = s.listFiles();
     setState(() {
@@ -342,6 +432,9 @@ class _HomeState extends State<Home> {
         students.clear();
         courses.clear();
         custom.clear();
+        confirmedAll.clear();
+        matrixIds = null;
+        matrixReady = false;
         loaded = false;
         fileName = '';
       }
@@ -404,6 +497,8 @@ class _HomeState extends State<Home> {
       if (!s.rem.remove(code)) s.rem.add(code);
     });
     dirty();
+    logOp('تبديل خانة في المصفوفة',
+        '${s.id} ${s.name} | $code → ${s.rem.contains(code) ? 'متبقٍ (*)' : 'منتهٍ (1)'}');
   }
 
   // ---------- نافذة تعديل الطالب ----------
@@ -549,8 +644,16 @@ class _HomeState extends State<Home> {
                     setS(() => delArmed = true);
                     return;
                   }
-                  setState(() => students.remove(s!.id));
+                  final delId = s!.id, delNm = s.name;
+                  setState(() {
+                    students.remove(delId);
+                    matrixIds?.remove(delId);
+                    confirmedAll.remove(delId);
+                  });
                   dirty();
+                  saveSel();
+                  saveConf();
+                  logOp('حذف طالب', '$delId $delNm');
                   Navigator.pop(ctx);
                   toast('تم حذف الطالب');
                 },
@@ -575,6 +678,7 @@ class _HomeState extends State<Home> {
                 }
                 final p = int.tryParse(pass.text.trim()) ?? 0;
                 final r = int.tryParse(reg.text.trim()) ?? 0;
+                final oldId = s?.id;
                 setState(() {
                   Student t;
                   if (isNew) {
@@ -596,8 +700,18 @@ class _HomeState extends State<Home> {
                   }
                   students[nid] = t;
                   major = t.major;
+                  if (oldId != null && oldId != nid) {
+                    if (matrixIds?.remove(oldId) == true) matrixIds!.add(nid);
+                    final cf = confirmedAll.remove(oldId);
+                    if (cf != null) confirmedAll[nid] = cf;
+                  }
+                  if (isNew) matrixIds?.add(nid);
                 });
                 dirty();
+                saveSel();
+                saveConf();
+                logOp(isNew ? 'إضافة طالب' : 'تعديل بيانات طالب',
+                    '$nid $nm | معدل ${g.toStringAsFixed(2)} | منجزة $p | مسجلة $r | سنة $year | $mj');
                 Navigator.pop(ctx);
                 toast('تم حفظ بيانات الطالب');
               },
@@ -677,6 +791,7 @@ class _HomeState extends State<Home> {
                   custom[c] = major;
                 });
                 dirty();
+                logOp('إضافة مقرر', '$c - $n (${int.tryParse(cr.text.trim()) ?? 0} ساعات) إلى $major');
                 Navigator.pop(ctx);
                 toast('أضيف المقرر $c');
               },
@@ -741,6 +856,7 @@ class _HomeState extends State<Home> {
     final out = path.toLowerCase().endsWith('.xlsx') ? path : '$path.xlsx';
     try {
       await File(out).writeAsBytes(bytes);
+      logOp('تصدير المصفوفة Excel', out);
       toast('تم حفظ الملف: $out');
     } catch (e) {
       toast('تعذر حفظ الملف: $e');
@@ -814,7 +930,10 @@ class _HomeState extends State<Home> {
                 key: ValueKey('p$activeId-${identityHashCode(matrixIds)}'),
                 students: scoped,
                 courses: courses,
-                ready: loaded && matrixIds != null),
+                ready: loaded && matrixIds != null,
+                confirmed: confirmedAll,
+                onChanged: saveConf,
+                onLog: logOp),
             !unlocked
                 ? lockView()
                 : ArchivePage(
@@ -825,6 +944,9 @@ class _HomeState extends State<Home> {
                 error: dbError,
                 onAdd: pickFile,
                 onActivate: activateFile,
+                onShowLog: showLog,
+                onExport: exportEncrypted,
+                onImport: importEncrypted,
                 onDelete: guardedDelete),
           ],
         ),
@@ -874,6 +996,108 @@ class _HomeState extends State<Home> {
       });
     }
     return ok;
+  }
+
+  Future<void> exportEncrypted(int id) async {
+    final st = store;
+    if (st == null) return;
+    if (!await askPassword(note: 'تصدير نسخة مشفّرة يتطلب كلمة المرور في كل مرة.')) return;
+    try {
+      if (id == activeId && saveT != null) flush();
+      final d = st.loadData(id);
+      final name = files.firstWhere((x) => x.id == id).name;
+      final map = {
+        'v': 1,
+        'name': name,
+        'students': [
+          for (final x in d.students.values)
+            {
+              'id': x.id, 'name': x.name, 'year': x.year, 'pass': x.pass, 'reg': x.reg,
+              'gpa': x.gpa, 'status': x.status, 'major': x.major, 'rem': x.rem.toList(),
+            }
+        ],
+        'courses': {
+          for (final e in d.courses.entries) e.key: {'name': e.value.name, 'cr': e.value.cr}
+        },
+        'custom': d.custom,
+        'sel': (st.loadSelection(id) ?? <String>{}).toList(),
+        'conf': st.loadConfirmed(id),
+      };
+      final enc = await encryptBytes(utf8.encode(jsonEncode(map)), _uploadPassword);
+      final base = name.replaceAll(RegExp(r'\.xlsx$', caseSensitive: false), '');
+      final path = await FilePicker.platform.saveFile(
+        dialogTitle: 'حفظ نسخة مشفّرة',
+        fileName: '$base.rmx',
+        type: FileType.custom,
+        allowedExtensions: ['rmx'],
+      );
+      if (path == null) return;
+      final out = path.toLowerCase().endsWith('.rmx') ? path : '$path.rmx';
+      await File(out).writeAsBytes(enc);
+      logOp('تصدير نسخة مشفّرة', '$name → $out');
+      toast('تم حفظ النسخة المشفّرة: $out');
+    } catch (e) {
+      toast('تعذر التصدير: $e');
+    }
+  }
+
+  Future<void> importEncrypted() async {
+    final st = store;
+    if (st == null) return;
+    if (!await askPassword(note: 'استيراد نسخة مشفّرة يتطلب كلمة المرور في كل مرة.')) return;
+    final res = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['rmx'],
+      withData: true,
+    );
+    if (res == null || res.files.isEmpty) return;
+    try {
+      final f = res.files.first;
+      final bytes = f.bytes ?? await File(f.path!).readAsBytes();
+      final plain = await decryptBytes(bytes, _uploadPassword);
+      final m = jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
+      final stu = <String, Student>{};
+      for (final e in (m['students'] as List)) {
+        final r = e as Map<String, dynamic>;
+        stu[r['id'] as String] = Student(
+          id: r['id'] as String,
+          name: (r['name'] ?? '') as String,
+          year: (r['year'] as num).toInt(),
+          pass: (r['pass'] as num).toInt(),
+          reg: (r['reg'] as num).toInt(),
+          gpa: (r['gpa'] as num).toDouble(),
+          status: (r['status'] ?? '') as String,
+          major: (r['major'] ?? '') as String,
+          rem: <String>{for (final c in (r['rem'] as List)) c as String},
+        );
+      }
+      final cr = <String, Course>{
+        for (final e in (m['courses'] as Map<String, dynamic>).entries)
+          e.key: Course((e.value['name'] ?? '') as String, (e.value['cr'] as num).toInt())
+      };
+      final cust = <String, String>{
+        for (final e in (m['custom'] as Map<String, dynamic>).entries) e.key: e.value as String
+      };
+      final sel = <String>{for (final x in (m['sel'] as List)) x as String};
+      final conf = <String, List<String>>{
+        for (final e in (m['conf'] as Map<String, dynamic>).entries)
+          e.key: [for (final c in (e.value as List)) c as String]
+      };
+      final name = (m['name'] ?? f.name) as String;
+      if (saveT != null) flush();
+      final id = st.insertFile(name);
+      st.saveData(id, stu, cr, cust);
+      if (sel.isNotEmpty) st.saveSelection(id, sel);
+      st.saveConfirmed(id, conf);
+      st.setActive(id);
+      activeId = id;
+      files = st.listFiles();
+      applyData(stu, cr, cust, name, sel: sel, conf: conf);
+      logOp('استيراد نسخة مشفّرة', '$name (${stu.length} طالب)');
+      toast('تم استيراد الملف إلى الأرشيف وتنشيطه');
+    } catch (e) {
+      toast('تعذر الاستيراد: كلمة المرور غير صحيحة أو الملف تالف.');
+    }
   }
 
   Future<void> guardedDelete(int id) async {
@@ -1044,6 +1268,11 @@ class _HomeState extends State<Home> {
                 } catch (e) {
                   toast('تعذر حفظ الإعداد: $e');
                 }
+                logOp('تعديل ساعات التخرج',
+                    'الافتراضي $gradDefault' +
+                        (gradByMajor.isEmpty
+                            ? ''
+                            : ' | ${gradByMajor.entries.map((e) => '${e.key}=${e.value}').join('، ')}'));
                 Navigator.pop(ctx);
                 toast('تم حفظ ساعات التخرج');
               },
@@ -1135,6 +1364,8 @@ class _HomeState extends State<Home> {
       yearF = null;
       q = '';
     });
+    saveSel();
+    logOp('اختيار الطلاب', '${known.length} طالب');
     if (unknown > 0) toast('تجاهلت $unknown رقمًا غير موجود في الملف');
   }
 
@@ -1635,6 +1866,15 @@ class Store {
       PRIMARY KEY(file_id, student_id, code))''');
     db.execute(
         'CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)');
+    db.execute('''CREATE TABLE IF NOT EXISTS selection(
+      file_id INTEGER NOT NULL, student_id TEXT NOT NULL,
+      PRIMARY KEY(file_id, student_id))''');
+    db.execute('''CREATE TABLE IF NOT EXISTS confirmed(
+      file_id INTEGER NOT NULL, student_id TEXT NOT NULL, ord INTEGER NOT NULL,
+      code TEXT NOT NULL, PRIMARY KEY(file_id, student_id, ord))''');
+    db.execute('''CREATE TABLE IF NOT EXISTS oplog(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, file_id INTEGER,
+      file_name TEXT, action TEXT NOT NULL, details TEXT)''');
     return Store._(db);
   }
 
@@ -1675,8 +1915,80 @@ class Store {
     return db.lastInsertRowId;
   }
 
+  void saveSelection(int fileId, Set<String> ids) {
+    db.execute('BEGIN');
+    try {
+      db.execute('DELETE FROM selection WHERE file_id = ?', [fileId]);
+      final p = db.prepare('INSERT INTO selection(file_id, student_id) VALUES (?, ?)');
+      for (final id in ids) {
+        p.execute([fileId, id]);
+      }
+      p.dispose();
+      db.execute('COMMIT');
+    } catch (e) {
+      db.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
+  Set<String>? loadSelection(int fileId) {
+    final rs = db.select('SELECT student_id FROM selection WHERE file_id = ?', [fileId]);
+    if (rs.isEmpty) return null;
+    return {for (final r in rs) r['student_id'] as String};
+  }
+
+  void saveConfirmed(int fileId, Map<String, List<String>> conf) {
+    db.execute('BEGIN');
+    try {
+      db.execute('DELETE FROM confirmed WHERE file_id = ?', [fileId]);
+      final p = db.prepare(
+          'INSERT INTO confirmed(file_id, student_id, ord, code) VALUES (?, ?, ?, ?)');
+      for (final e in conf.entries) {
+        for (var i = 0; i < e.value.length; i++) {
+          p.execute([fileId, e.key, i, e.value[i]]);
+        }
+      }
+      p.dispose();
+      db.execute('COMMIT');
+    } catch (e) {
+      db.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
+  Map<String, List<String>> loadConfirmed(int fileId) {
+    final out = <String, List<String>>{};
+    for (final r in db.select(
+        'SELECT student_id, code FROM confirmed WHERE file_id = ? ORDER BY student_id, ord',
+        [fileId])) {
+      (out[r['student_id'] as String] ??= <String>[]).add(r['code'] as String);
+    }
+    return out;
+  }
+
+  void log(int? fileId, String? fileName, String action, String details) {
+    db.execute(
+        'INSERT INTO oplog(ts, file_id, file_name, action, details) VALUES (?,?,?,?,?)',
+        [DateTime.now().toIso8601String(), fileId, fileName, action, details]);
+  }
+
+  List<Map<String, String>> recentLog({int limit = 500}) {
+    final rs = db.select(
+        'SELECT ts, file_name, action, details FROM oplog ORDER BY id DESC LIMIT ?',
+        [limit]);
+    return [
+      for (final r in rs)
+        {
+          'ts': (r['ts'] ?? '') as String,
+          'file': (r['file_name'] ?? '') as String,
+          'action': (r['action'] ?? '') as String,
+          'details': (r['details'] ?? '') as String,
+        }
+    ];
+  }
+
   void deleteFile(int id) {
-    for (final t in ['remaining', 'students', 'courses']) {
+    for (final t in ['remaining', 'students', 'courses', 'selection', 'confirmed']) {
       db.execute('DELETE FROM $t WHERE file_id = ?', [id]);
     }
     db.execute('DELETE FROM files WHERE id = ?', [id]);
@@ -1985,6 +2297,114 @@ String _colName(int i) {
     n = (n - 1) ~/ 26;
   }
   return s;
+}
+
+// ---------- تشفير النسخ (AES-256-GCM + PBKDF2) ----------
+const List<int> _rmxMagic = [0x52, 0x4D, 0x58, 0x31]; // RMX1
+
+Future<cg.SecretKey> _rmxKey(String pw, List<int> salt) => cg.Pbkdf2(
+      macAlgorithm: cg.Hmac.sha256(),
+      iterations: 100000,
+      bits: 256,
+    ).deriveKeyFromPassword(password: pw, nonce: salt);
+
+Future<Uint8List> encryptBytes(List<int> plain, String pw) async {
+  final rnd = math.Random.secure();
+  final salt = List<int>.generate(16, (_) => rnd.nextInt(256));
+  final box = await cg.AesGcm.with256bits()
+      .encrypt(plain, secretKey: await _rmxKey(pw, salt));
+  return Uint8List.fromList([..._rmxMagic, ...salt, ...box.concatenation()]);
+}
+
+Future<List<int>> decryptBytes(List<int> data, String pw) async {
+  if (data.length < 4 + 16 + 12 + 16 ||
+      !(data[0] == _rmxMagic[0] && data[1] == _rmxMagic[1] &&
+          data[2] == _rmxMagic[2] && data[3] == _rmxMagic[3])) {
+    throw 'ملف غير صالح';
+  }
+  final salt = data.sublist(4, 20);
+  final box = cg.SecretBox.fromConcatenation(data.sublist(20), nonceLength: 12, macLength: 16);
+  return cg.AesGcm.with256bits().decrypt(box, secretKey: await _rmxKey(pw, salt));
+}
+
+// ---------- ملف Word (docx) ----------
+String _wRun(String text, {bool bold = false, int sz = 22}) =>
+    '<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/>'
+    '${bold ? '<w:b/><w:bCs/>' : ''}<w:sz w:val="$sz"/><w:szCs w:val="$sz"/><w:rtl/></w:rPr>'
+    '<w:t xml:space="preserve">${_esc(text)}</w:t></w:r>';
+
+String _wPar(String text, {bool bold = false, int sz = 22}) =>
+    '<w:p><w:pPr><w:bidi/><w:spacing w:before="60" w:after="60"/><w:jc w:val="center"/></w:pPr>'
+    '${text.isEmpty ? '' : _wRun(text, bold: bold, sz: sz)}</w:p>';
+
+String _wCell(int w, List<String> pars, {int span = 1, String? fill}) =>
+    '<w:tc><w:tcPr><w:tcW w:w="$w" w:type="dxa"/>'
+    '${span > 1 ? '<w:gridSpan w:val="$span"/>' : ''}'
+    '${fill != null ? '<w:shd w:val="clear" w:color="auto" w:fill="$fill"/>' : ''}'
+    '<w:vAlign w:val="center"/></w:tcPr>${pars.join()}</w:tc>';
+
+String _wRow(List<String> cells) =>
+    '<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="420" w:hRule="atLeast"/></w:trPr>${cells.join()}</w:tr>';
+
+Uint8List buildDocx(List<MapEntry<Student, List<String>>> items, Map<String, Course> courses) {
+  const w = [1440, 3300, 750, 750, 2110, 2110];
+  const total = 10460;
+  const bd = '<w:{n} w:val="single" w:sz="6" w:space="0" w:color="000000"/>';
+  final borders = ['top', 'left', 'bottom', 'right', 'insideH', 'insideV']
+      .map((n) => bd.replaceAll('{n}', n))
+      .join();
+  final body = StringBuffer();
+  for (final e in items) {
+    final s = e.key;
+    final rows = StringBuffer();
+    rows.write(_wRow([
+      _wCell(w[0] + w[1] + w[2], [_wPar(s.name, bold: true), _wPar(s.id, bold: true)],
+          span: 3, fill: 'EDEDED'),
+      _wCell(w[3] + w[4] + w[5], [_wPar('المرشد الأكاديمي:', bold: true)],
+          span: 3, fill: 'EDEDED'),
+    ]));
+    rows.write(_wRow([
+      _wCell(w[0], [_wPar('الرمز', bold: true)], fill: 'D9D9D9'),
+      _wCell(w[1], [_wPar('اسم المقرر', bold: true)], fill: 'D9D9D9'),
+      _wCell(w[2], [_wPar('فئة', bold: true)], fill: 'D9D9D9'),
+      _wCell(w[3], [_wPar('زمرة', bold: true)], fill: 'D9D9D9'),
+      _wCell(w[4] + w[5], [_wPar('اليوم و الوقت', bold: true)], span: 2, fill: 'D9D9D9'),
+    ]));
+    for (final c in e.value) {
+      final n = courses[c]?.name ?? '';
+      rows.write(_wRow([
+        _wCell(w[0], [_wPar(c)]),
+        _wCell(w[1], [_wPar(n.isEmpty ? c : n)]),
+        _wCell(w[2], [_wPar('')]),
+        _wCell(w[3], [_wPar('')]),
+        _wCell(w[4], [_wPar('')]),
+        _wCell(w[5], [_wPar('')]),
+      ]));
+    }
+    body.write('<w:tbl><w:tblPr><w:bidiVisual/><w:tblW w:w="$total" w:type="dxa"/>'
+        '<w:tblBorders>$borders</w:tblBorders><w:tblLayout w:type="fixed"/></w:tblPr>'
+        '<w:tblGrid>${w.map((x) => '<w:gridCol w:w="$x"/>').join()}</w:tblGrid>$rows</w:tbl>');
+    body.write(_wPar(''));
+  }
+  const head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  final doc = '$head<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+      '<w:body>$body<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
+      '<w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720" w:header="360" w:footer="360" w:gutter="0"/>'
+      '<w:bidi/></w:sectPr></w:body></w:document>';
+  final files = <String, List<int>>{
+    '[Content_Types].xml': utf8.encode(
+        '$head<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '</Types>'),
+    '_rels/.rels': utf8.encode(
+        '$head<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        '</Relationships>'),
+    'word/document.xml': utf8.encode(doc),
+  };
+  return zipStore(files);
 }
 
 String _esc(String s) =>
@@ -2634,11 +3054,17 @@ class PickPage extends StatefulWidget {
   final Map<String, Student> students;
   final Map<String, Course> courses;
   final bool ready;
+  final Map<String, List<String>> confirmed;
+  final VoidCallback onChanged;
+  final void Function(String action, String details) onLog;
   const PickPage({
     super.key,
     required this.students,
     required this.courses,
     required this.ready,
+    required this.confirmed,
+    required this.onChanged,
+    required this.onLog,
   });
   @override
   State<PickPage> createState() => _PickPageState();
@@ -2647,15 +3073,13 @@ class PickPage extends StatefulWidget {
 class _PickPageState extends State<PickPage> {
   String? selId;
   final Set<String> picked = {};
-  // الطلاب الذين تم تأكيد موادهم (بترتيب التأكيد): الرقم الجامعي -> رموز المواد
-  final Map<String, List<String>> confirmed = {};
   bool busy = false;
 
   void select(String id) => setState(() {
         selId = id;
         picked
           ..clear()
-          ..addAll(confirmed[id] ?? const <String>[]);
+          ..addAll(widget.confirmed[id] ?? const <String>[]);
       });
 
   void toast(String m) {
@@ -2795,7 +3219,7 @@ class _PickPageState extends State<PickPage> {
     final out = <MapEntry<Student, List<String>>>[];
     for (final id in ids) {
       final st = widget.students[id];
-      final codes = confirmed[id];
+      final codes = widget.confirmed[id];
       if (st == null || codes == null || codes.isEmpty) continue;
       out.add(MapEntry(st, codes));
     }
@@ -2832,9 +3256,33 @@ class _PickPageState extends State<PickPage> {
       if (path == null) return;
       final out = path.toLowerCase().endsWith('.pdf') ? path : '$path.pdf';
       await File(out).writeAsBytes(bytes);
+      widget.onLog('تصدير PDF', '${items.length} طالب → $out');
       if (mounted) toast('تم حفظ الملف: $out');
     } catch (e) {
       if (mounted) toast('تعذر إنشاء ملف PDF: $e');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> exportDocx(List<MapEntry<Student, List<String>>> items, String fileName) async {
+    if (items.isEmpty) return;
+    setState(() => busy = true);
+    try {
+      final bytes = buildDocx(items, widget.courses);
+      final path = await FilePicker.platform.saveFile(
+        dialogTitle: 'حفظ ملف Word',
+        fileName: fileName,
+        type: FileType.custom,
+        allowedExtensions: ['docx'],
+      );
+      if (path == null) return;
+      final out = path.toLowerCase().endsWith('.docx') ? path : '$path.docx';
+      await File(out).writeAsBytes(bytes);
+      widget.onLog('تصدير Word', '${items.length} طالب → $out');
+      if (mounted) toast('تم حفظ الملف: $out');
+    } catch (e) {
+      if (mounted) toast('تعذر إنشاء ملف Word: $e');
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -2852,11 +3300,11 @@ class _PickPageState extends State<PickPage> {
     for (final c in chosen) {
       hrs += widget.courses[c]?.cr ?? 0;
     }
-    final conf = s == null ? null : confirmed[s.id];
+    final conf = s == null ? null : widget.confirmed[s.id];
     final isConfirmed = conf != null &&
         conf.length == chosen.length &&
         conf.toSet().containsAll(chosen);
-    final confIds = confirmed.keys.where((id) => widget.students.containsKey(id)).toList();
+    final confIds = widget.confirmed.keys.where((id) => widget.students.containsKey(id)).toList();
 
     Widget spinner() => const SizedBox(
         width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2));
@@ -2921,7 +3369,7 @@ class _PickPageState extends State<PickPage> {
                   FilledButton.icon(
                     onPressed: chosen.isEmpty
                         ? null
-                        : () => setState(() => confirmed[s.id] = List<String>.of(chosen)),
+                        : () => setState(() => widget.confirmed[s.id] = List<String>.of(chosen)),
                     icon: const Icon(Icons.check_circle_outline),
                     label: Text(conf != null ? 'تحديث التأكيد' : 'تأكيد المواد'),
                   )
@@ -2931,7 +3379,11 @@ class _PickPageState extends State<PickPage> {
                     label: const Text('تم تأكيد المواد'),
                   ),
                   TextButton(
-                      onPressed: () => setState(() => confirmed.remove(s.id)),
+                      onPressed: () {
+                        setState(() => widget.confirmed.remove(s.id));
+                        widget.onChanged();
+                        widget.onLog('إلغاء تأكيد مواد', '${s.id} ${s.name}');
+                      },
                       child: const Text('إلغاء التأكيد')),
                 ],
                 FilledButton.tonalIcon(
@@ -2940,6 +3392,13 @@ class _PickPageState extends State<PickPage> {
                       : () => exportPdf(itemsFor([s.id]), 'courses-${s.id}.pdf'),
                   icon: busy ? spinner() : const Icon(Icons.picture_as_pdf),
                   label: const Text('تصدير PDF لهذا الطالب'),
+                ),
+                FilledButton.tonalIcon(
+                  onPressed: (!isConfirmed || busy)
+                      ? null
+                      : () => exportDocx(itemsFor([s.id]), 'courses-${s.id}.docx'),
+                  icon: busy ? spinner() : const Icon(Icons.description),
+                  label: const Text('تصدير Word لهذا الطالب'),
                 ),
               ]),
               const SizedBox(height: 6),
@@ -2963,25 +3422,35 @@ class _PickPageState extends State<PickPage> {
                         leading: Text(id, style: const TextStyle(fontWeight: FontWeight.w600)),
                         title: Text(widget.students[id]!.name,
                             maxLines: 1, overflow: TextOverflow.ellipsis),
-                        subtitle: Text('${confirmed[id]!.length} مقرر'),
+                        subtitle: Text('${widget.confirmed[id]!.length} مقرر'),
                         onTap: () => select(id),
                         trailing: IconButton(
                           tooltip: 'إزالة',
                           icon: const Icon(Icons.close),
-                          onPressed: () => setState(() => confirmed.remove(id)),
+                          onPressed: () {
+                            setState(() => widget.confirmed.remove(id));
+                            widget.onChanged();
+                            widget.onLog('إلغاء تأكيد مواد', '$id ${widget.students[id]?.name ?? ''}');
+                          },
                         ),
                       ),
                     const SizedBox(height: 8),
-                    Align(
-                      alignment: AlignmentDirectional.centerStart,
-                      child: FilledButton.icon(
+                    Wrap(spacing: 10, runSpacing: 8, children: [
+                      FilledButton.icon(
                         onPressed: busy
                             ? null
                             : () => exportPdf(itemsFor(confIds), 'courses-all.pdf'),
                         icon: busy ? spinner() : const Icon(Icons.picture_as_pdf),
                         label: Text('تصدير PDF لكل الطلاب المؤكدين (${confIds.length})'),
                       ),
-                    ),
+                      FilledButton.icon(
+                        onPressed: busy
+                            ? null
+                            : () => exportDocx(itemsFor(confIds), 'courses-all.docx'),
+                        icon: busy ? spinner() : const Icon(Icons.description),
+                        label: Text('تصدير Word لكل الطلاب المؤكدين (${confIds.length})'),
+                      ),
+                    ]),
                   ]),
                 ),
               ),
@@ -3004,10 +3473,16 @@ class ArchivePage extends StatefulWidget {
   final ValueChanged<int> onDelete;
   final DateTime? unlockedUntil;
   final VoidCallback onLock;
+  final VoidCallback onShowLog;
+  final ValueChanged<int> onExport;
+  final VoidCallback onImport;
   const ArchivePage({
     super.key,
     required this.unlockedUntil,
     required this.onLock,
+    required this.onShowLog,
+    required this.onExport,
+    required this.onImport,
     required this.files,
     required this.activeId,
     required this.error,
@@ -3050,6 +3525,14 @@ class _ArchivePageState extends State<ArchivePage> {
                   onPressed: widget.onLock,
                   icon: const Icon(Icons.lock_outline, size: 18),
                   label: const Text('قفل الآن')),
+              TextButton.icon(
+                  onPressed: widget.onShowLog,
+                  icon: const Icon(Icons.history, size: 18),
+                  label: const Text('سجل العمليات')),
+              TextButton.icon(
+                  onPressed: widget.onImport,
+                  icon: const Icon(Icons.file_open_outlined, size: 18),
+                  label: const Text('استيراد نسخة مشفّرة')),
             ]),
             Text(
                 'تُحفظ الملفات المرفوعة في قاعدة بيانات SQLite على جهازك، فلا تحتاج لرفعها في كل مرة. فعّل أي ملف ليصبح هو المعروض في كل الصفحات.',
@@ -3080,7 +3563,11 @@ class _ArchivePageState extends State<ArchivePage> {
                       FilledButton.tonal(
                           onPressed: () => widget.onActivate(f.id),
                           child: const Text('تنشيط')),
-                    const SizedBox(width: 8),
+                    IconButton(
+                        tooltip: 'تصدير نسخة مشفّرة',
+                        icon: const Icon(Icons.lock_outline),
+                        onPressed: () => widget.onExport(f.id)),
+                    const SizedBox(width: 4),
                     confirmId == f.id
                         ? TextButton(
                             style: TextButton.styleFrom(foregroundColor: cs.error),
