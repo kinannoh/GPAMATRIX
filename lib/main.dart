@@ -42,29 +42,31 @@ const List<ExtraCourse> itExtraCourses = [
   ExtraCourse('SHIU1001', 'سوريا الطبيعية', 2),
 ];
 
+final Set<String> itExtraCodes = {for (final e in itExtraCourses) e.code};
+const Color extraColor = Color(0xFFE67E22);
+bool isExtra(String c) => itExtraCodes.contains(c);
+
 bool isItMajor(String m) => RegExp(r'\bIT\b').hasMatch(m);
 
-// تضيف المقررات الثابتة لكل طالب IT وتعرّفها في قائمة المقررات
-void addItExtras(Map<String, Student> st, Map<String, Course> cr) {
+// تضيف المقررات الثابتة لكل طالب IT وتعرّفها في قائمة المقررات.
+// prev: آخر قيم وضعها الموظف لهذه المقررات (طالب -> مقرر -> متبقٍ؟) فتُحفظ كما هي.
+void addItExtras(Map<String, Student> st, Map<String, Course> cr,
+    [Map<String, Map<String, bool>>? prev]) {
   for (final e in itExtraCourses) {
     cr.putIfAbsent(e.code, () => Course(e.name, e.cr));
   }
   for (final x in st.values) {
-    if (isItMajor(x.major)) {
-      for (final e in itExtraCourses) {
+    if (!isItMajor(x.major)) continue;
+    for (final e in itExtraCourses) {
+      final was = prev?[x.id]?[e.code];
+      if (was == false) {
+        x.rem.remove(e.code);
+      } else {
         x.rem.add(e.code);
       }
     }
   }
 }
-
-const statusAr = <String, String>{
-  'Admission Operation': 'مستمر',
-  'Re-Activate': 'إعادة تفعيل',
-  'Freeze': 'تجميد',
-  'Postpone of Study': 'تأجيل دراسة',
-};
-String statusLabel(String s) => s.isEmpty ? '—' : (statusAr[s] ?? s);
 
 class Student {
   String id, name, status, major;
@@ -430,16 +432,30 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       return;
     }
     if (saveT != null) flush();
+    final prevSel = matrixIds == null ? null : Set<String>.of(matrixIds!);
+    final prevConf = <String, List<String>>{
+      for (final e in confirmedAll.entries) e.key: List<String>.of(e.value)
+    };
     final id = store!.insertFile(name);
-    addItExtras(st, cr);
+    addItExtras(st, cr, store!.loadExtraState());
     store!.setSetting('extras_$id', '1');
     store!.saveData(id, st, cr, {});
     store!.setActive(id);
+    if (prevSel != null && prevSel.isNotEmpty) {
+      store!.saveSelection(id, prevSel);
+      store!.saveConfirmed(id, prevConf);
+    }
     activeId = id;
     files = store!.listFiles();
-    applyData(st, cr, {}, name);
+    applyData(st, cr, {}, name, sel: prevSel, conf: prevConf);
     logOp('إضافة ملف إلى الأرشيف', '$name (${st.length} طالب)');
-    toast('أضيف الملف إلى الأرشيف وتم تنشيطه');
+    if (prevSel != null && prevSel.isNotEmpty) {
+      final kept = prevSel.where(st.containsKey).length;
+      logOp('تحديث المصفوفة تلقائيًا', 'أُبقيت قائمة الطلاب المحفوظة: $kept من ${prevSel.length}');
+      toast('أضيف الملف وتم تحديث المصفوفة تلقائيًا بنفس الطلاب المحفوظين ($kept من ${prevSel.length} موجودون في الملف الجديد)');
+    } else {
+      toast('أضيف الملف إلى الأرشيف وتم تنشيطه');
+    }
   }
 
   void activateFile(int id, {bool log = true}) {
@@ -448,7 +464,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     if (saveT != null) flush();
     final d = s.loadData(id);
     if (s.getSetting('extras_$id') == null) {
-      addItExtras(d.students, d.courses);
+      addItExtras(d.students, d.courses, s.loadExtraState());
       s.setSetting('extras_$id', '1');
       s.saveData(id, d.students, d.courses, d.custom);
     }
@@ -1738,7 +1754,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                       child: Text((courses[c]?.name ?? '').isEmpty ? c : courses[c]!.name,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 11)),
+                          style: TextStyle(
+                              fontSize: 11,
+                              color: isExtra(c) ? extraColor : null,
+                              fontWeight: isExtra(c) ? FontWeight.w600 : null)),
                     ),
                   ),
                 ),
@@ -1959,6 +1978,9 @@ class Store {
     db.execute('''CREATE TABLE IF NOT EXISTS confirmed(
       file_id INTEGER NOT NULL, student_id TEXT NOT NULL, ord INTEGER NOT NULL,
       code TEXT NOT NULL, PRIMARY KEY(file_id, student_id, ord))''');
+    db.execute('''CREATE TABLE IF NOT EXISTS extra_state(
+      student_id TEXT NOT NULL, code TEXT NOT NULL, rem INTEGER NOT NULL,
+      PRIMARY KEY(student_id, code))''');
     db.execute('''CREATE TABLE IF NOT EXISTS oplog(
       id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, file_id INTEGER,
       file_name TEXT, action TEXT NOT NULL, details TEXT)''');
@@ -2000,6 +2022,14 @@ class Store {
     db.execute('INSERT INTO files(name, added_at, active) VALUES (?, ?, 0)',
         [name, DateTime.now().toIso8601String()]);
     return db.lastInsertRowId;
+  }
+
+  Map<String, Map<String, bool>> loadExtraState() {
+    final out = <String, Map<String, bool>>{};
+    for (final r in db.select('SELECT student_id, code, rem FROM extra_state')) {
+      (out[r['student_id'] as String] ??= {})[r['code'] as String] = (r['rem'] as int) == 1;
+    }
+    return out;
   }
 
   void saveSelection(int fileId, Set<String> ids) {
@@ -2094,7 +2124,14 @@ class Store {
           'INSERT INTO remaining(file_id,student_id,code) VALUES (?,?,?)');
       final pc = db.prepare(
           'INSERT INTO courses(file_id,code,name,cr,custom_major) VALUES (?,?,?,?,?)');
+      final pe = db.prepare(
+          'INSERT OR REPLACE INTO extra_state(student_id, code, rem) VALUES (?,?,?)');
       for (final s in st.values) {
+        if (isItMajor(s.major)) {
+          for (final e in itExtraCourses) {
+            pe.execute([s.id, e.code, s.rem.contains(e.code) ? 1 : 0]);
+          }
+        }
         ps.execute([fileId, s.id, s.name, s.year, s.reg, s.pass, s.gpa, s.status, s.major]);
         for (final c in s.rem) {
           pr.execute([fileId, s.id, c]);
@@ -2106,6 +2143,7 @@ class Store {
       ps.dispose();
       pr.dispose();
       pc.dispose();
+      pe.dispose();
       db.execute('COMMIT');
     } catch (e) {
       db.execute('ROLLBACK');
@@ -3048,7 +3086,7 @@ class _GpaPageState extends State<GpaPage> {
           Checkbox(value: on, onChanged: (v) => setPicked(c, v == true)),
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(nameOf(c)),
+              Text(nameOf(c), style: isExtra(c) ? const TextStyle(color: extraColor) : null),
               Text('$c  •  ${k?.cr ?? 0} ساعات',
                   style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
             ]),
@@ -3440,9 +3478,11 @@ class _PickPageState extends State<PickPage> {
                           picked.remove(c);
                         }
                       }),
-                      title: Text((widget.courses[c]?.name ?? '').isEmpty
-                          ? c
-                          : widget.courses[c]!.name),
+                      title: Text(
+                          (widget.courses[c]?.name ?? '').isEmpty
+                              ? c
+                              : widget.courses[c]!.name,
+                          style: isExtra(c) ? const TextStyle(color: extraColor) : null),
                       subtitle: Text('$c  •  ${widget.courses[c]?.cr ?? 0} ساعات',
                           style: TextStyle(color: cs.outline)),
                       controlAffinity: ListTileControlAffinity.leading,
