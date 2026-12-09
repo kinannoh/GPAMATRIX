@@ -18,6 +18,46 @@ import 'package:sqlite3/sqlite3.dart' as sql;
 
 void main() => runApp(const App());
 
+// مقررات ثابتة تُضاف دائمًا كمتبقية لطلاب اختصاص IT
+class ExtraCourse {
+  final String code, name;
+  final int cr;
+  const ExtraCourse(this.code, this.name, this.cr);
+}
+
+const List<ExtraCourse> itExtraCourses = [
+  ExtraCourse('ENIT5521', 'الحقائق الافتراضية', 3),
+  ExtraCourse('ENIT5515', 'الويب الدلالي', 3),
+  ExtraCourse('ENIT5516', 'التنقيب في المعطيات', 3),
+  ExtraCourse('ENIT5517', 'نظم استرجاع المعطيات', 3),
+  ExtraCourse('ENIT5522', 'تمييز أنماط وصور', 3),
+  ExtraCourse('ENIT5523', 'الرؤية الحاسوبية', 3),
+  ExtraCourse('ENIT5524', 'المنطق العائم', 3),
+  ExtraCourse('ENIT5525', 'النظم الخبيرة وقواعد المعرفة', 3),
+  ExtraCourse('ENIT5526', 'الشبكات العصبونية', 3),
+  ExtraCourse('ENIT5527', 'التعلم التلقائي', 3),
+  ExtraCourse('ENRQ0203', 'إنكليزي مختصتين', 2),
+  ExtraCourse('ENRQ0201', 'مهارات تواصل', 2),
+  ExtraCourse('PSYU1001', 'علم النفس', 2),
+  ExtraCourse('SHIU1001', 'سوريا الطبيعية', 2),
+];
+
+bool isItMajor(String m) => RegExp(r'\bIT\b').hasMatch(m);
+
+// تضيف المقررات الثابتة لكل طالب IT وتعرّفها في قائمة المقررات
+void addItExtras(Map<String, Student> st, Map<String, Course> cr) {
+  for (final e in itExtraCourses) {
+    cr.putIfAbsent(e.code, () => Course(e.name, e.cr));
+  }
+  for (final x in st.values) {
+    if (isItMajor(x.major)) {
+      for (final e in itExtraCourses) {
+        x.rem.add(e.code);
+      }
+    }
+  }
+}
+
 const statusAr = <String, String>{
   'Admission Operation': 'مستمر',
   'Re-Activate': 'إعادة تفعيل',
@@ -384,12 +424,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   Future<void> addToArchive(
       String name, Map<String, Student> st, Map<String, Course> cr) async {
     if (store == null) {
+      addItExtras(st, cr);
       applyData(st, cr, {}, name);
       toast('تعذر الحفظ في الأرشيف، الملف في الذاكرة فقط.');
       return;
     }
     if (saveT != null) flush();
     final id = store!.insertFile(name);
+    addItExtras(st, cr);
+    store!.setSetting('extras_$id', '1');
     store!.saveData(id, st, cr, {});
     store!.setActive(id);
     activeId = id;
@@ -404,6 +447,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     if (s == null) return;
     if (saveT != null) flush();
     final d = s.loadData(id);
+    if (s.getSetting('extras_$id') == null) {
+      addItExtras(d.students, d.courses);
+      s.setSetting('extras_$id', '1');
+      s.saveData(id, d.students, d.courses, d.custom);
+    }
     s.setActive(id);
     activeId = id;
     files = s.listFiles();
@@ -685,6 +733,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     t = Student(
                         id: nid, name: nm, year: year, pass: p, reg: r, gpa: g,
                         status: status, major: mj);
+                    if (isItMajor(mj)) {
+                      for (final e in itExtraCourses) {
+                        t.rem.add(e.code);
+                        courses.putIfAbsent(e.code, () => Course(e.name, e.cr));
+                      }
+                    }
                   } else {
                     t = s!;
                     students.remove(s.id);
@@ -1086,6 +1140,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       final name = (m['name'] ?? f.name) as String;
       if (saveT != null) flush();
       final id = st.insertFile(name);
+      st.setSetting('extras_$id', '1');
       st.saveData(id, stu, cr, cust);
       if (sel.isNotEmpty) st.saveSelection(id, sel);
       st.saveConfirmed(id, conf);
@@ -1347,7 +1402,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     }
   }
 
-  void generateFromText() {
+  Future<void> generateFromText() async {
     final ids = RegExp(r'[0-9]+')
         .allMatches(normDigits(idsC.text))
         .map((m) => m.group(0)!)
@@ -1358,14 +1413,46 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       return;
     }
     final unknown = ids.length - known.length;
+    var result = known;
+    var how = 'اختيار الطلاب';
+    final old = matrixIds;
+    if (old != null && old.isNotEmpty && !(old.length == known.length && old.containsAll(known))) {
+      final fresh = known.difference(old).length;
+      final choice = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('توجد قائمة طلاب محفوظة'),
+          content: Text(
+              'القائمة الحالية فيها ${old.length} طالب، والقائمة الجديدة فيها ${known.length} طالب ($fresh منهم غير موجودين في القائمة الحالية).\n\nماذا تريد أن تفعل؟'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+            TextButton(
+                style: TextButton.styleFrom(foregroundColor: Theme.of(ctx).colorScheme.error),
+                onPressed: () => Navigator.pop(ctx, 'replace'),
+                child: const Text('حذف القائمة القديمة واعتماد الجديدة')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, 'merge'),
+                child: const Text('إضافة الجدد إلى القدامى')),
+          ],
+        ),
+      );
+      if (choice == null) return;
+      if (choice == 'merge') {
+        result = {...old, ...known};
+        how = 'إضافة طلاب إلى القائمة';
+      } else {
+        how = 'استبدال قائمة الطلاب';
+      }
+    }
     setState(() {
-      matrixIds = known;
+      matrixIds = result;
       matrixReady = true;
       yearF = null;
       q = '';
+      idsC.text = result.join('\n');
     });
     saveSel();
-    logOp('اختيار الطلاب', '${known.length} طالب');
+    logOp(how, '${known.length} طالب في القائمة المرفوعة، والمجموع الآن ${result.length}');
     if (unknown > 0) toast('تجاهلت $unknown رقمًا غير موجود في الملف');
   }
 
