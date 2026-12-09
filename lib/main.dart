@@ -1979,13 +1979,20 @@ Widget needImageView() {
   );
 }
 
-Widget studentCard(ThemeData t, Student s) => Card(
+Widget studentCard(ThemeData t, Student s, {bool showGpa = false}) => Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Text(s.name, style: t.textTheme.titleLarge),
           Text('${s.id}  •  ${s.major}  •  السنة ${s.year}',
               style: TextStyle(color: t.colorScheme.outline)),
+          if (showGpa) ...[
+            const SizedBox(height: 8),
+            Text('المعدل الحالي في الملف: ${s.gpa.toStringAsFixed(2)}',
+                style: t.textTheme.titleMedium?.copyWith(color: t.colorScheme.primary)),
+            Text('للعرض فقط، أدخل المعدل والساعات في الحقول أدناه.',
+                style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.outline)),
+          ],
         ]),
       ),
     );
@@ -2111,7 +2118,7 @@ class _GpaPageState extends State<GpaPage> {
       } else {
         // مقرر معاد: لا تضاف ساعاته، يضاف فرق النقاط فقط
         final pm = readNum(pt, 0, 100);
-        if (pm == null || (strict && (pm < 50 || pm >= 60))) {
+        if (pm == null || (strict ? pm >= 50 : pm >= 60)) {
           badPrev.add(c);
           continue;
         }
@@ -2131,7 +2138,7 @@ class _GpaPageState extends State<GpaPage> {
         return 'أدخل العلامة الجديدة (من 0 إلى 100) للمقررات: ${missing.map(nameOf).join('، ')}';
       }
       return 'العلامة السابقة غير صالحة للمقررات: ${badPrev.map(nameOf).join('، ')}. '
-          'عندما يكون المعدل 2 فأعلى تُقبل إعادة المقررات التي علامتها بين 50 و59 فقط.';
+          '${strict ? 'عندما يكون المعدل 2 فأعلى تُقبل إعادة المقررات الراسبة فقط (علامتها السابقة أقل من 50).' : 'عندما يكون المعدل أقل من 2 تُقبل إعادة المقررات التي علامتها السابقة أقل من 60.'}';
     }
 
     String modeNote() {
@@ -2139,12 +2146,11 @@ class _GpaPageState extends State<GpaPage> {
         return 'اترك «العلامة السابقة» فارغة للمقرر الجديد، وأدخلها للمقرر المُعاد.';
       }
       if (curGpa < 2) {
-        return 'المعدل أقل من 2: إن كان الطالب يعيد مقررًا رسب فيه (أقل من 50) فأدخل علامته السابقة؛ '
-            'ساعاته محسوبة أصلًا ضمن الساعات الكلية بنقاط صفر، فتضاف نقاط المقرر الجديدة فقط دون زيادة الساعات. '
-            'وإن كان يعيد مقررًا علامته بين 50 و59 فيضاف فرق النقاط فقط.';
+        return 'المعدل أقل من 2: يُسمح بإعادة المقررات التي علامتها السابقة أقل من 50 أو بين 50 و59، وبأخذ مقررات جديدة. '
+            'المقرر المُعاد لا تضاف ساعاته (محسوبة أصلًا)، ويضاف فرق النقاط فقط (للراسب نقاطه القديمة صفر).';
       }
-      return 'إعادة مقرر علامته السابقة بين 50 و59: أدخل علامته السابقة فيضاف فرق النقاط فقط دون زيادة الساعات. '
-          'اترك الخانة فارغة للمقرر الجديد.';
+      return 'المعدل 2 فأعلى: يُسمح بإعادة المقررات الراسبة فقط (علامتها السابقة أقل من 50) وبأخذ مقررات جديدة، '
+          'ولا تُقبل إعادة مقرر علامته بين 50 و59. اترك «العلامة السابقة» فارغة للمقرر الجديد.';
     }
 
     final done = (curGpa != null && curGpa < 2)
@@ -2184,7 +2190,7 @@ class _GpaPageState extends State<GpaPage> {
 
     return [
       const SizedBox(height: 14),
-      studentCard(t, s),
+      studentCard(t, s, showGpa: true),
       const SizedBox(height: 10),
       result,
       const SizedBox(height: 10),
