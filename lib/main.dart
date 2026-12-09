@@ -765,7 +765,7 @@ class _HomeState extends State<Home> {
           bottom: const TabBar(tabs: [
             Tab(text: 'المصفوفة'),
             Tab(text: 'حساب المعدل'),
-            Tab(text: 'اختيار المواد و PDF'),
+            Tab(text: 'تجهيز جدول جديد للطالب'),
             Tab(text: 'الأرشيف'),
           ]),
         ),
@@ -1265,10 +1265,15 @@ class _HomeState extends State<Home> {
                           BoxDecoration(color: zebra(i), border: Border(left: line, bottom: line)),
                       child: Tooltip(
                         message: 'تعديل بيانات الطالب',
-                        child: Text(s.name.isEmpty ? '(بدون اسم)' : s.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontWeight: FontWeight.w500)),
+                        child: Row(children: [
+                          Expanded(
+                            child: Text(s.name.isEmpty ? '(بدون اسم)' : s.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontWeight: FontWeight.w500)),
+                          ),
+                          if (isGrad(s)) gradBadge(),
+                        ]),
                       ),
                     ),
                   );
@@ -1958,6 +1963,7 @@ class _StudentSearchState extends State<StudentSearch> {
                 selectedTileColor: t.colorScheme.primaryContainer,
                 leading: Text(x.id, style: const TextStyle(fontWeight: FontWeight.w600)),
                 title: Text(x.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                trailing: isGrad(x) ? gradBadge() : null,
                 onTap: () => widget.onSelect(x.id),
               );
             },
@@ -1979,11 +1985,32 @@ Widget needImageView() {
   );
 }
 
+const int gradHours = 172;
+bool isGrad(Student s) => s.pass + s.reg >= gradHours;
+
+Widget gradBadge() => Row(mainAxisSize: MainAxisSize.min, children: [
+      Container(
+        width: 10,
+        height: 10,
+        decoration: BoxDecoration(
+          color: Colors.red,
+          shape: BoxShape.circle,
+          boxShadow: [BoxShadow(color: Colors.red.withOpacity(.7), blurRadius: 6)],
+        ),
+      ),
+      const SizedBox(width: 5),
+      const Text('خريج',
+          style: TextStyle(color: Colors.red, fontWeight: FontWeight.w700, fontSize: 12)),
+    ]);
+
 Widget studentCard(ThemeData t, Student s, {bool showGpa = false}) => Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(s.name, style: t.textTheme.titleLarge),
+          Row(children: [
+            Flexible(child: Text(s.name, style: t.textTheme.titleLarge)),
+            if (isGrad(s)) ...[const SizedBox(width: 12), gradBadge()],
+          ]),
           Text('${s.id}  •  ${s.major}  •  السنة ${s.year}',
               style: TextStyle(color: t.colorScheme.outline)),
           if (showGpa) ...[
@@ -2378,11 +2405,15 @@ class PickPage extends StatefulWidget {
 class _PickPageState extends State<PickPage> {
   String? selId;
   final Set<String> picked = {};
+  // الطلاب الذين تم تأكيد موادهم (بترتيب التأكيد): الرقم الجامعي -> رموز المواد
+  final Map<String, List<String>> confirmed = {};
   bool busy = false;
 
   void select(String id) => setState(() {
         selId = id;
-        picked.clear();
+        picked
+          ..clear()
+          ..addAll(confirmed[id] ?? const <String>[]);
       });
 
   void toast(String m) {
@@ -2393,7 +2424,7 @@ class _PickPageState extends State<PickPage> {
 
   static const int rowsPerPage = 14;
 
-  Widget pdfPage(Student s, List<String> chunk, int startIdx, int pageNo, int pages) {
+  Widget pdfPage(List<MapEntry<Student, String>> chunk, int pageNo, int pages, String title) {
     const black = Colors.black;
     TextStyle ts({bool bold = false}) => TextStyle(
         color: black, fontSize: 13, fontWeight: bold ? FontWeight.w700 : FontWeight.w400);
@@ -2411,9 +2442,9 @@ class _PickPageState extends State<PickPage> {
       padding: const EdgeInsets.all(48),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         if (pageNo == 0) ...[
-          const Text('المواد المختارة للطالب',
+          Text(title,
               textAlign: TextAlign.center,
-              style: TextStyle(color: black, fontSize: 22, fontWeight: FontWeight.w700)),
+              style: const TextStyle(color: black, fontSize: 22, fontWeight: FontWeight.w700)),
           const SizedBox(height: 4),
           Text(now, textAlign: TextAlign.center, style: ts()),
           const SizedBox(height: 18),
@@ -2438,13 +2469,13 @@ class _PickPageState extends State<PickPage> {
               cell('الساعات', head: true),
               cell('العلامة المتوقعة', head: true),
             ]),
-            for (final c in chunk)
+            for (final e in chunk)
               TableRow(children: [
-                cell(s.id),
-                cell(s.name),
-                cell(c),
-                cell(widget.courses[c]?.name ?? ''),
-                cell('${widget.courses[c]?.cr ?? ''}'),
+                cell(e.key.id),
+                cell(e.key.name),
+                cell(e.value),
+                cell(widget.courses[e.value]?.name ?? ''),
+                cell('${widget.courses[e.value]?.cr ?? ''}'),
                 cell(''),
               ]),
           ],
@@ -2455,17 +2486,32 @@ class _PickPageState extends State<PickPage> {
     );
   }
 
-  Future<void> exportPdf(Student s, List<String> codes) async {
+  List<MapEntry<Student, String>> entriesFor(Iterable<String> ids) {
+    final out = <MapEntry<Student, String>>[];
+    for (final id in ids) {
+      final st = widget.students[id];
+      final codes = confirmed[id];
+      if (st == null || codes == null) continue;
+      for (final c in codes) {
+        out.add(MapEntry(st, c));
+      }
+    }
+    return out;
+  }
+
+  Future<void> exportPdf(
+      List<MapEntry<Student, String>> entries, String fileName, String title) async {
+    if (entries.isEmpty) return;
     setState(() => busy = true);
     try {
-      final chunks = <List<String>>[];
-      for (var i = 0; i < codes.length; i += rowsPerPage) {
-        chunks.add(codes.sublist(i, (i + rowsPerPage).clamp(0, codes.length)));
+      final chunks = <List<MapEntry<Student, String>>>[];
+      for (var i = 0; i < entries.length; i += rowsPerPage) {
+        chunks.add(entries.sublist(i, (i + rowsPerPage).clamp(0, entries.length)));
       }
       final doc = pw.Document();
       for (var i = 0; i < chunks.length; i++) {
         final png = await renderWidgetPng(
-            context, pdfPage(s, chunks[i], i * rowsPerPage, i, chunks.length),
+            context, pdfPage(chunks[i], i, chunks.length, title),
             const Size(794, 1123), 2.5);
         final img = pw.MemoryImage(png);
         doc.addPage(pw.Page(
@@ -2481,7 +2527,7 @@ class _PickPageState extends State<PickPage> {
       final bytes = await doc.save();
       final path = await FilePicker.platform.saveFile(
         dialogTitle: 'حفظ ملف PDF',
-        fileName: 'courses-${s.id}.pdf',
+        fileName: fileName,
         type: FileType.custom,
         allowedExtensions: ['pdf'],
       );
@@ -2508,6 +2554,15 @@ class _PickPageState extends State<PickPage> {
     for (final c in chosen) {
       hrs += widget.courses[c]?.cr ?? 0;
     }
+    final conf = s == null ? null : confirmed[s.id];
+    final isConfirmed = conf != null &&
+        conf.length == chosen.length &&
+        conf.toSet().containsAll(chosen);
+    final confIds = confirmed.keys.where((id) => widget.students.containsKey(id)).toList();
+
+    Widget spinner() => const SizedBox(
+        width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2));
+
     return Align(
       alignment: Alignment.topCenter,
       child: ConstrainedBox(
@@ -2559,21 +2614,77 @@ class _PickPageState extends State<PickPage> {
                 ]),
               ),
               const SizedBox(height: 12),
-              Align(
-                alignment: AlignmentDirectional.centerStart,
-                child: FilledButton.icon(
-                  onPressed: (chosen.isEmpty || busy) ? null : () => exportPdf(s, chosen),
-                  icon: busy
-                      ? const SizedBox(
-                          width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                      : const Icon(Icons.picture_as_pdf),
-                  label: const Text('تصدير PDF'),
+              Wrap(spacing: 10, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+                if (!isConfirmed)
+                  FilledButton.icon(
+                    onPressed: chosen.isEmpty
+                        ? null
+                        : () => setState(() => confirmed[s.id] = List<String>.of(chosen)),
+                    icon: const Icon(Icons.check_circle_outline),
+                    label: Text(conf != null ? 'تحديث التأكيد' : 'تأكيد المواد'),
+                  )
+                else ...[
+                  Chip(
+                    avatar: Icon(Icons.check_circle, color: cs.primary),
+                    label: const Text('تم تأكيد المواد'),
+                  ),
+                  TextButton(
+                      onPressed: () => setState(() => confirmed.remove(s.id)),
+                      child: const Text('إلغاء التأكيد')),
+                ],
+                FilledButton.tonalIcon(
+                  onPressed: (!isConfirmed || busy)
+                      ? null
+                      : () => exportPdf(entriesFor([s.id]), 'courses-${s.id}.pdf',
+                          'المواد المختارة للطالب'),
+                  icon: busy ? spinner() : const Icon(Icons.picture_as_pdf),
+                  label: const Text('تصدير PDF لهذا الطالب'),
                 ),
-              ),
+              ]),
               const SizedBox(height: 6),
               Text(
-                  'يحتوي الملف على جدول فيه الرقم الجامعي والاسم والمواد المختارة (كل مادة في سطر) وعمود «العلامة المتوقعة» فارغ.',
+                  'أكّد المواد أولًا ثم صدّر. يحتوي الملف على جدول فيه الرقم الجامعي والاسم والمواد المختارة (كل مادة في سطر) وعمود «العلامة المتوقعة» فارغ.',
                   style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
+            ],
+            if (confIds.isNotEmpty) ...[
+              const SizedBox(height: 18),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                    Text('الطلاب المؤكدة موادهم (${confIds.length})',
+                        style: t.textTheme.titleSmall),
+                    const SizedBox(height: 6),
+                    for (final id in confIds)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Text(id, style: const TextStyle(fontWeight: FontWeight.w600)),
+                        title: Text(widget.students[id]!.name,
+                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                        subtitle: Text('${confirmed[id]!.length} مقرر'),
+                        onTap: () => select(id),
+                        trailing: IconButton(
+                          tooltip: 'إزالة',
+                          icon: const Icon(Icons.close),
+                          onPressed: () => setState(() => confirmed.remove(id)),
+                        ),
+                      ),
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: FilledButton.icon(
+                        onPressed: busy
+                            ? null
+                            : () => exportPdf(entriesFor(confIds), 'courses-all.pdf',
+                                'المواد المختارة للطلاب'),
+                        icon: busy ? spinner() : const Icon(Icons.picture_as_pdf),
+                        label: Text('تصدير PDF لكل الطلاب المؤكدين (${confIds.length})'),
+                      ),
+                    ),
+                  ]),
+                ),
+              ),
             ],
           ],
         ),
