@@ -253,6 +253,17 @@ class _HomeState extends State<Home> {
     try {
       final st = await Store.open();
       store = st;
+      try {
+        final g = st.getSetting('grad');
+        if (g != null) {
+          final m = jsonDecode(g) as Map<String, dynamic>;
+          gradDefault = (m['default'] as num?)?.toInt() ?? 151;
+          gradByMajor = {
+            for (final e in ((m['byMajor'] ?? {}) as Map<String, dynamic>).entries)
+              e.key: (e.value as num).toInt()
+          };
+        }
+      } catch (_) {}
       files = st.listFiles();
       final a = st.activeId();
       if (a != null) {
@@ -755,6 +766,10 @@ class _HomeState extends State<Home> {
         appBar: AppBar(
           title: const Text('مصفوفة المتبقي'),
           actions: [
+            IconButton(
+                tooltip: 'ساعات التخرج',
+                icon: const Icon(Icons.school_outlined),
+                onPressed: gradSettings),
             if (loaded)
               TextButton.icon(
                   onPressed: busy ? null : pickFile,
@@ -862,6 +877,101 @@ class _HomeState extends State<Home> {
       ),
     );
     return ok == true;
+  }
+
+  // ---------- ساعات التخرج ----------
+  Future<void> gradSettings() async {
+    final majors = <String>{
+      ...students.values.map((e) => e.major),
+      ...gradByMajor.keys,
+    }.toList()
+      ..sort();
+    final defC = TextEditingController(text: '$gradDefault');
+    final ctrls = {
+      for (final m in majors)
+        m: TextEditingController(text: gradByMajor.containsKey(m) ? '${gradByMajor[m]}' : '')
+    };
+    String? err;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => AlertDialog(
+          title: const Text('ساعات التخرج'),
+          content: SizedBox(
+            width: 460,
+            child: SingleChildScrollView(
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                const Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Text(
+                      'يُعدّ الطالب خريجًا إذا بلغ مجموع (المنجزة + المسجلة) هذه القيمة أو تجاوزها. '
+                      'اترك خانة التخصص فارغة ليستعمل القيمة الافتراضية.'),
+                ),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: defC,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                      labelText: 'القيمة الافتراضية', border: OutlineInputBorder()),
+                ),
+                for (final m in majors) ...[
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: ctrls[m],
+                    keyboardType: TextInputType.number,
+                    decoration: InputDecoration(
+                        labelText: m,
+                        hintText: 'الافتراضي',
+                        border: const OutlineInputBorder()),
+                  ),
+                ],
+                if (err != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: Text(err!, style: TextStyle(color: Theme.of(ctx).colorScheme.error)),
+                  ),
+              ]),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+            FilledButton(
+              onPressed: () {
+                final d = int.tryParse(defC.text.trim());
+                if (d == null || d <= 0) {
+                  setS(() => err = 'أدخل رقمًا صحيحًا للقيمة الافتراضية.');
+                  return;
+                }
+                final by = <String, int>{};
+                for (final m in majors) {
+                  final t = ctrls[m]!.text.trim();
+                  if (t.isEmpty) continue;
+                  final v = int.tryParse(t);
+                  if (v == null || v <= 0) {
+                    setS(() => err = 'قيمة غير صالحة للتخصص: $m');
+                    return;
+                  }
+                  by[m] = v;
+                }
+                setState(() {
+                  gradDefault = d;
+                  gradByMajor = by;
+                });
+                try {
+                  store?.setSetting(
+                      'grad', jsonEncode({'default': gradDefault, 'byMajor': gradByMajor}));
+                } catch (e) {
+                  toast('تعذر حفظ الإعداد: $e');
+                }
+                Navigator.pop(ctx);
+                toast('تم حفظ ساعات التخرج');
+              },
+              child: const Text('حفظ'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   // ---------- اختيار الطلاب من صورة ----------
@@ -1430,7 +1540,18 @@ class Store {
     db.execute('''CREATE TABLE IF NOT EXISTS remaining(
       file_id INTEGER NOT NULL, student_id TEXT NOT NULL, code TEXT NOT NULL,
       PRIMARY KEY(file_id, student_id, code))''');
+    db.execute(
+        'CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)');
     return Store._(db);
+  }
+
+  String? getSetting(String key) {
+    final rs = db.select('SELECT value FROM settings WHERE key = ?', [key]);
+    return rs.isEmpty ? null : rs.first['value'] as String?;
+  }
+
+  void setSetting(String key, String value) {
+    db.execute('INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)', [key, value]);
   }
 
   List<ArchiveFile> listFiles() {
@@ -1985,8 +2106,11 @@ Widget needImageView() {
   );
 }
 
-const int gradHours = 172;
-bool isGrad(Student s) => s.pass + s.reg >= gradHours;
+// ساعات التخرج: قيمة افتراضية يمكن تعديلها، مع قيمة خاصة لكل تخصص عند الحاجة
+int gradDefault = 151;
+Map<String, int> gradByMajor = {};
+int gradFor(String major) => gradByMajor[major] ?? gradDefault;
+bool isGrad(Student s) => s.pass + s.reg >= gradFor(s.major);
 
 Widget gradBadge() => Row(mainAxisSize: MainAxisSize.min, children: [
       Container(
