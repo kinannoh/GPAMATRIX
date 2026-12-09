@@ -98,6 +98,9 @@ class _HomeState extends State<Home> {
   Set<String>? matrixIds;
   final TextEditingController idsC = TextEditingController();
   bool ocrBusy = false;
+  DateTime? unlockedUntil;
+  Timer? lockT;
+  Timer? tickT;
   String? ocrMsg;
 
   final ScrollController vA = ScrollController();
@@ -130,6 +133,8 @@ class _HomeState extends State<Home> {
   @override
   void dispose() {
     if (saveT != null) flush();
+    lockT?.cancel();
+    tickT?.cancel();
     idsC.dispose();
     vA.dispose();
     vB.dispose();
@@ -144,7 +149,7 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> pickFile() async {
-    if (!await askPassword()) return;
+    if (!await requestUnlock()) return;
     final res = await FilePicker.platform.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['xlsx'],
@@ -766,6 +771,17 @@ class _HomeState extends State<Home> {
         appBar: AppBar(
           title: const Text('مصفوفة المتبقي'),
           actions: [
+            if (unlocked)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: ActionChip(
+                  tooltip: 'اضغط للقفل الآن',
+                  avatar: const Icon(Icons.lock_open, size: 18),
+                  label: Text('مفتوح  $countdown',
+                      style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()])),
+                  onPressed: lockNow,
+                ),
+              ),
             IconButton(
                 tooltip: 'ساعات التخرج',
                 icon: const Icon(Icons.school_outlined),
@@ -799,13 +815,17 @@ class _HomeState extends State<Home> {
                 students: scoped,
                 courses: courses,
                 ready: loaded && matrixIds != null),
-            ArchivePage(
+            !unlocked
+                ? lockView()
+                : ArchivePage(
+                unlockedUntil: unlockedUntil,
+                onLock: lockNow,
                 files: files,
                 activeId: activeId,
                 error: dbError,
                 onAdd: pickFile,
                 onActivate: activateFile,
-                onDelete: deleteFile),
+                onDelete: guardedDelete),
           ],
         ),
       ),
@@ -831,10 +851,71 @@ class _HomeState extends State<Home> {
     return set.toList()..sort();
   }
 
-  // ---------- قفل رفع الملف ----------
+  // ---------- قفل رفع الملف والأرشيف (دقيقتان بعد إدخال كلمة المرور) ----------
+  static const Duration unlockFor = Duration(minutes: 2);
+
+  bool get unlocked => unlockedUntil != null && DateTime.now().isBefore(unlockedUntil!);
+
+  Future<bool> requestUnlock() async {
+    if (unlocked) return true;
+    final ok = await askPassword();
+    if (ok && mounted) {
+      lockT?.cancel();
+      setState(() => unlockedUntil = DateTime.now().add(unlockFor));
+      lockT = Timer(unlockFor, lockNow);
+      tickT?.cancel();
+      tickT = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted) return;
+        if (!unlocked) {
+          lockNow();
+        } else {
+          setState(() {});
+        }
+      });
+    }
+    return ok;
+  }
+
+  Future<void> guardedDelete(int id) async {
+    if (!await askPassword(note: 'حذف ملف من الأرشيف يتطلب كلمة المرور في كل مرة.')) return;
+    deleteFile(id);
+  }
+
+  String get countdown {
+    final r = unlockedUntil == null ? Duration.zero : unlockedUntil!.difference(DateTime.now());
+    final sec = r.isNegative ? 0 : r.inSeconds;
+    return '${(sec ~/ 60).toString().padLeft(2, '0')}:${(sec % 60).toString().padLeft(2, '0')}';
+  }
+
+  void lockNow() {
+    lockT?.cancel();
+    tickT?.cancel();
+    if (mounted) setState(() => unlockedUntil = null);
+  }
+
+  Widget lockView() {
+    final t = Theme.of(context);
+    return Center(
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Icon(Icons.lock_outline, size: 48, color: t.colorScheme.outline),
+        const SizedBox(height: 12),
+        const Text('الأرشيف مقفول'),
+        const SizedBox(height: 12),
+        FilledButton.icon(
+            onPressed: requestUnlock,
+            icon: const Icon(Icons.lock_open),
+            label: const Text('فتح بكلمة المرور')),
+        const SizedBox(height: 8),
+        Text('يبقى الفتح دقيقتين ثم يُقفل تلقائيًا.',
+            style: t.textTheme.bodySmall?.copyWith(color: t.colorScheme.outline)),
+      ]),
+    );
+  }
+
   static const String _uploadPassword = '09385935111994';
 
-  Future<bool> askPassword() async {
+  Future<bool> askPassword(
+      {String note = 'أدخل كلمة المرور. يبقى الفتح دقيقتين ثم يُقفل تلقائيًا.'}) async {
     final c = TextEditingController();
     String? err;
     final ok = await showDialog<bool>(
@@ -850,11 +931,11 @@ class _HomeState extends State<Home> {
           }
 
           return AlertDialog(
-            title: const Text('رفع الملف مقفل'),
+            title: const Text('مقفول بكلمة مرور'),
             content: SizedBox(
               width: 340,
               child: Column(mainAxisSize: MainAxisSize.min, children: [
-                const Text('أدخل كلمة المرور لرفع ملف المتبقي.'),
+                Text(note),
                 const SizedBox(height: 12),
                 TextField(
                   controller: c,
@@ -1162,6 +1243,7 @@ class _HomeState extends State<Home> {
     final majors = students.values.map((e) => e.major).toSet().toList()..sort();
     final years = all.map((e) => e.year).toSet().toList()..sort();
     if (yearF != null && !years.contains(yearF)) yearF = null;
+    final grads = all.where(isGrad).length;
     var stars = 0;
     for (final s in rows) {
       stars += s.rem.length;
@@ -1261,9 +1343,20 @@ class _HomeState extends State<Home> {
               style: TextStyle(color: cs.outline)),
         ]),
         const SizedBox(height: 6),
-        Text(
-            'الطلاب المعروضون: ${rows.length} من ${all.length}   •   المقررات: ${codes.length}   •   مجموع خانات (*): $stars   •   الملف: $fileName',
-            style: TextStyle(color: cs.outline)),
+        Text.rich(
+          TextSpan(style: TextStyle(color: cs.outline), children: [
+            TextSpan(
+                text: 'عدد الطلاب الكلي: ${all.length}',
+                style: TextStyle(color: cs.onSurface, fontWeight: FontWeight.w700)),
+            const TextSpan(text: '   •   '),
+            TextSpan(
+                text: 'الخريجون: $grads',
+                style: const TextStyle(color: Colors.red, fontWeight: FontWeight.w700)),
+            TextSpan(
+                text:
+                    '   •   المعروضون: ${rows.length}   •   المقررات: ${codes.length}   •   مجموع خانات (*): $stars   •   الملف: $fileName'),
+          ]),
+        ),
         const SizedBox(height: 8),
         Expanded(
           child: rows.isEmpty
@@ -1999,11 +2092,13 @@ class StudentSearch extends StatefulWidget {
   final Map<String, Student> students;
   final String? selectedId;
   final ValueChanged<String> onSelect;
+  final bool gradFilter;
   const StudentSearch({
     super.key,
     required this.students,
     required this.selectedId,
     required this.onSelect,
+    this.gradFilter = false,
   });
   @override
   State<StudentSearch> createState() => _StudentSearchState();
@@ -2011,6 +2106,7 @@ class StudentSearch extends StatefulWidget {
 
 class _StudentSearchState extends State<StudentSearch> {
   final TextEditingController qC = TextEditingController();
+  bool gradOnly = false;
 
   @override
   void dispose() {
@@ -2021,7 +2117,9 @@ class _StudentSearchState extends State<StudentSearch> {
   List<Student> matches() {
     final q = qC.text.trim().toLowerCase();
     final list = widget.students.values
-        .where((s) => q.isEmpty || s.id.contains(q) || s.name.toLowerCase().contains(q))
+        .where((s) =>
+            (!gradOnly || isGrad(s)) &&
+            (q.isEmpty || s.id.contains(q) || s.name.toLowerCase().contains(q)))
         .toList();
     list.sort((a, b) => a.name.compareTo(b.name));
     return list;
@@ -2059,6 +2157,20 @@ class _StudentSearchState extends State<StudentSearch> {
         const SizedBox(width: 10),
         FilledButton(onPressed: search, child: const Text('بحث')),
       ]),
+      if (widget.gradFilter)
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: FilterChip(
+              avatar: const Icon(Icons.circle, color: Colors.red, size: 12),
+              label: Text(
+                  'الخريجون فقط (${widget.students.values.where(isGrad).length})'),
+              selected: gradOnly,
+              onSelected: (v) => setState(() => gradOnly = v),
+            ),
+          ),
+        ),
       const SizedBox(height: 8),
       if (widget.students.isEmpty)
         const Text('لم يتم تحديد طلاب بعد.')
@@ -2512,6 +2624,12 @@ Future<Uint8List> renderWidgetPng(
   }
 }
 
+class PdfBlock {
+  final Student s;
+  final List<String> codes;
+  PdfBlock(this.s, this.codes);
+}
+
 class PickPage extends StatefulWidget {
   final Map<String, Student> students;
   final Map<String, Course> courses;
@@ -2546,97 +2664,153 @@ class _PickPageState extends State<PickPage> {
       ..showSnackBar(SnackBar(content: Text(m)));
   }
 
-  static const int rowsPerPage = 14;
+  // تخطيط الصفحات: لكل طالب جدول مستقل، ويُقسَّم عند امتلاء الصفحة
+  static const double pageAvail = 960;
+  static const double headRows = 46 + 38 + 18;
 
-  Widget pdfPage(List<MapEntry<Student, String>> chunk, int pageNo, int pages, String title) {
+  double rowEst(String c) {
+    final n = widget.courses[c]?.name ?? '';
+    return n.length > 26 ? 64 : 42;
+  }
+
+  List<List<PdfBlock>> paginate(List<MapEntry<Student, List<String>>> items) {
+    final pages = <List<PdfBlock>>[[]];
+    var used = 0.0;
+    for (final e in items) {
+      final codes = List<String>.of(e.value);
+      while (codes.isNotEmpty) {
+        if (used + headRows + rowEst(codes.first) > pageAvail && pages.last.isNotEmpty) {
+          pages.add([]);
+          used = 0;
+        }
+        final take = <String>[];
+        var h = headRows;
+        while (codes.isNotEmpty && used + h + rowEst(codes.first) <= pageAvail) {
+          h += rowEst(codes.first);
+          take.add(codes.removeAt(0));
+        }
+        if (take.isEmpty) {
+          h += rowEst(codes.first);
+          take.add(codes.removeAt(0));
+        }
+        pages.last.add(PdfBlock(e.key, take));
+        used += h;
+      }
+    }
+    return pages;
+  }
+
+  Widget pdfBlock(PdfBlock b) {
     const black = Colors.black;
-    TextStyle ts({bool bold = false}) => TextStyle(
-        color: black, fontSize: 13, fontWeight: bold ? FontWeight.w700 : FontWeight.w400);
-    Widget cell(String t, {bool head = false}) => Container(
+    const line = BorderSide(color: Colors.black87, width: 1);
+    TextStyle ts({bool bold = false, double size = 13}) => TextStyle(
+        color: black, fontSize: size, fontWeight: bold ? FontWeight.w700 : FontWeight.w400);
+    const total = 698.0;
+    const wCode = 96.0, wName = 220.0, wGrp = 50.0, wDay = 141.0;
+
+    Widget cell(double w, Widget child, {Color? bg, double minH = 40}) => Container(
+          width: w,
+          constraints: BoxConstraints(minHeight: minH),
           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
-          color: head ? const Color(0xFFE6ECEA) : null,
           alignment: Alignment.center,
-          child: Text(t, textAlign: TextAlign.center, style: ts(bold: head)),
+          decoration: BoxDecoration(color: bg, border: const Border(left: line, bottom: line)),
+          child: child,
         );
-    final now = DateTime.now().toString().substring(0, 10);
+    Widget txt(String t, {bool bold = false, double size = 13}) =>
+        Text(t, textAlign: TextAlign.center, style: ts(bold: bold, size: size));
+    const head = Color(0xFFF1F4F3);
+
+    return Container(
+      width: total + 1,
+      decoration: const BoxDecoration(border: Border(top: line, right: line)),
+      child: Column(children: [
+        IntrinsicHeight(
+          child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            cell(
+              384,
+              Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                Flexible(child: Text(b.s.name, style: ts(bold: true, size: 15))),
+                const SizedBox(width: 18),
+                Text(b.s.id, style: ts(size: 15)),
+              ]),
+              minH: 46,
+            ),
+            cell(
+              total - 384,
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: Text('المرشد الأكاديمي:', style: ts()),
+              ),
+              minH: 46,
+            ),
+          ]),
+        ),
+        IntrinsicHeight(
+          child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            cell(wCode, txt('الرمز', bold: true), bg: head, minH: 38),
+            cell(wName, txt('اسم المقرر', bold: true), bg: head, minH: 38),
+            cell(wGrp, txt('فئة', bold: true), bg: head, minH: 38),
+            cell(wGrp, txt('زمرة', bold: true), bg: head, minH: 38),
+            cell(wDay * 2, txt('اليوم و الوقت', bold: true), bg: head, minH: 38),
+          ]),
+        ),
+        for (final c in b.codes)
+          IntrinsicHeight(
+            child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              cell(wCode, txt(c), minH: 42),
+              cell(wName, txt(widget.courses[c]?.name ?? ''), minH: 42),
+              cell(wGrp, txt(''), minH: 42),
+              cell(wGrp, txt(''), minH: 42),
+              cell(wDay, txt(''), minH: 42),
+              cell(wDay, txt(''), minH: 42),
+            ]),
+          ),
+      ]),
+    );
+  }
+
+  Widget pdfPage(List<PdfBlock> blocks, int pageNo, int pages) {
     return Container(
       width: 794,
       height: 1123,
       color: Colors.white,
       padding: const EdgeInsets.all(48),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        if (pageNo == 0) ...[
-          Text(title,
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: black, fontSize: 22, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 4),
-          Text(now, textAlign: TextAlign.center, style: ts()),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        for (final b in blocks) ...[
+          pdfBlock(b),
           const SizedBox(height: 18),
         ],
-        Table(
-          border: TableBorder.all(color: Colors.black87),
-          defaultVerticalAlignment: TableCellVerticalAlignment.middle,
-          columnWidths: const {
-            0: FixedColumnWidth(100),
-            1: FlexColumnWidth(1.2),
-            2: FixedColumnWidth(92),
-            3: FlexColumnWidth(1.4),
-            4: FixedColumnWidth(48),
-            5: FixedColumnWidth(110),
-          },
-          children: [
-            TableRow(children: [
-              cell('الرقم الجامعي', head: true),
-              cell('الاسم', head: true),
-              cell('رمز المادة', head: true),
-              cell('اسم المادة', head: true),
-              cell('الساعات', head: true),
-              cell('العلامة المتوقعة', head: true),
-            ]),
-            for (final e in chunk)
-              TableRow(children: [
-                cell(e.key.id),
-                cell(e.key.name),
-                cell(e.value),
-                cell(widget.courses[e.value]?.name ?? ''),
-                cell('${widget.courses[e.value]?.cr ?? ''}'),
-                cell(''),
-              ]),
-          ],
-        ),
         const Spacer(),
-        Text('صفحة ${pageNo + 1} من $pages', textAlign: TextAlign.center, style: ts()),
+        if (pages > 1)
+          Align(
+            alignment: Alignment.center,
+            child: Text('صفحة ${pageNo + 1} من $pages',
+                style: const TextStyle(color: Colors.black54, fontSize: 11)),
+          ),
       ]),
     );
   }
 
-  List<MapEntry<Student, String>> entriesFor(Iterable<String> ids) {
-    final out = <MapEntry<Student, String>>[];
+  List<MapEntry<Student, List<String>>> itemsFor(Iterable<String> ids) {
+    final out = <MapEntry<Student, List<String>>>[];
     for (final id in ids) {
       final st = widget.students[id];
       final codes = confirmed[id];
-      if (st == null || codes == null) continue;
-      for (final c in codes) {
-        out.add(MapEntry(st, c));
-      }
+      if (st == null || codes == null || codes.isEmpty) continue;
+      out.add(MapEntry(st, codes));
     }
     return out;
   }
 
-  Future<void> exportPdf(
-      List<MapEntry<Student, String>> entries, String fileName, String title) async {
-    if (entries.isEmpty) return;
+  Future<void> exportPdf(List<MapEntry<Student, List<String>>> items, String fileName) async {
+    if (items.isEmpty) return;
     setState(() => busy = true);
     try {
-      final chunks = <List<MapEntry<Student, String>>>[];
-      for (var i = 0; i < entries.length; i += rowsPerPage) {
-        chunks.add(entries.sublist(i, (i + rowsPerPage).clamp(0, entries.length)));
-      }
+      final pages = paginate(items);
       final doc = pw.Document();
-      for (var i = 0; i < chunks.length; i++) {
+      for (var i = 0; i < pages.length; i++) {
         final png = await renderWidgetPng(
-            context, pdfPage(chunks[i], i, chunks.length, title),
-            const Size(794, 1123), 2.5);
+            context, pdfPage(pages[i], i, pages.length), const Size(794, 1123), 2.5);
         final img = pw.MemoryImage(png);
         doc.addPage(pw.Page(
           pageFormat: PdfPageFormat.a4,
@@ -2694,7 +2868,11 @@ class _PickPageState extends State<PickPage> {
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
-            StudentSearch(students: widget.students, selectedId: selId, onSelect: select),
+            StudentSearch(
+                students: widget.students,
+                selectedId: selId,
+                onSelect: select,
+                gradFilter: true),
             if (s != null) ...[
               const SizedBox(height: 14),
               studentCard(t, s),
@@ -2759,15 +2937,14 @@ class _PickPageState extends State<PickPage> {
                 FilledButton.tonalIcon(
                   onPressed: (!isConfirmed || busy)
                       ? null
-                      : () => exportPdf(entriesFor([s.id]), 'courses-${s.id}.pdf',
-                          'المواد المختارة للطالب'),
+                      : () => exportPdf(itemsFor([s.id]), 'courses-${s.id}.pdf'),
                   icon: busy ? spinner() : const Icon(Icons.picture_as_pdf),
                   label: const Text('تصدير PDF لهذا الطالب'),
                 ),
               ]),
               const SizedBox(height: 6),
               Text(
-                  'أكّد المواد أولًا ثم صدّر. يحتوي الملف على جدول فيه الرقم الجامعي والاسم والمواد المختارة (كل مادة في سطر) وعمود «العلامة المتوقعة» فارغ.',
+                  'أكّد المواد أولًا ثم صدّر. يحتوي الملف على جدول لكل طالب (الاسم والرقم الجامعي والمقررات)، وتبقى خانات المرشد الأكاديمي والفئة والزمرة واليوم والوقت فارغة لتعبئتها بعد الطباعة.',
                   style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
             ],
             if (confIds.isNotEmpty) ...[
@@ -2800,8 +2977,7 @@ class _PickPageState extends State<PickPage> {
                       child: FilledButton.icon(
                         onPressed: busy
                             ? null
-                            : () => exportPdf(entriesFor(confIds), 'courses-all.pdf',
-                                'المواد المختارة للطلاب'),
+                            : () => exportPdf(itemsFor(confIds), 'courses-all.pdf'),
                         icon: busy ? spinner() : const Icon(Icons.picture_as_pdf),
                         label: Text('تصدير PDF لكل الطلاب المؤكدين (${confIds.length})'),
                       ),
@@ -2826,8 +3002,12 @@ class ArchivePage extends StatefulWidget {
   final VoidCallback onAdd;
   final ValueChanged<int> onActivate;
   final ValueChanged<int> onDelete;
+  final DateTime? unlockedUntil;
+  final VoidCallback onLock;
   const ArchivePage({
     super.key,
+    required this.unlockedUntil,
+    required this.onLock,
     required this.files,
     required this.activeId,
     required this.error,
@@ -2861,6 +3041,16 @@ class _ArchivePageState extends State<ArchivePage> {
                   label: const Text('إضافة ملف جديد')),
             ]),
             const SizedBox(height: 6),
+            Row(children: [
+              if (widget.unlockedUntil != null)
+                Text(
+                    'الأرشيف مفتوح حتى ${widget.unlockedUntil!.hour.toString().padLeft(2, '0')}:${widget.unlockedUntil!.minute.toString().padLeft(2, '0')}',
+                    style: TextStyle(color: cs.primary)),
+              TextButton.icon(
+                  onPressed: widget.onLock,
+                  icon: const Icon(Icons.lock_outline, size: 18),
+                  label: const Text('قفل الآن')),
+            ]),
             Text(
                 'تُحفظ الملفات المرفوعة في قاعدة بيانات SQLite على جهازك، فلا تحتاج لرفعها في كل مرة. فعّل أي ملف ليصبح هو المعروض في كل الصفحات.',
                 style: TextStyle(color: cs.outline)),
