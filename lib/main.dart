@@ -1024,6 +1024,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 onActivate: activateFile,
                 onShowLog: showLog,
                 onExport: exportEncrypted,
+                onExportAll: exportAllEncrypted,
                 onImport: importEncrypted,
                 onDelete: guardedDelete),
           ],
@@ -1076,6 +1077,106 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     return ok;
   }
 
+  Map<String, dynamic> packFile(Store st, int id, String name) {
+    final d = st.loadData(id);
+    return {
+      'v': 1,
+      'name': name,
+      'students': [
+        for (final x in d.students.values)
+          {
+            'id': x.id, 'name': x.name, 'year': x.year, 'pass': x.pass, 'reg': x.reg,
+            'gpa': x.gpa, 'status': x.status, 'major': x.major, 'rem': x.rem.toList(),
+          }
+      ],
+      'courses': {
+        for (final e in d.courses.entries) e.key: {'name': e.value.name, 'cr': e.value.cr}
+      },
+      'custom': d.custom,
+      'sel': (st.loadSelection(id) ?? <String>{}).toList(),
+      'conf': st.loadConfirmed(id),
+    };
+  }
+
+  // يُدخل ملفًا من نسخة مشفّرة إلى الأرشيف كملف جديد ويعيد رقمه
+  int unpackFile(Store st, Map<String, dynamic> m, String fallbackName) {
+    final stu = <String, Student>{};
+    for (final e in (m['students'] as List)) {
+      final r = e as Map<String, dynamic>;
+      stu[r['id'] as String] = Student(
+        id: r['id'] as String,
+        name: (r['name'] ?? '') as String,
+        year: (r['year'] as num).toInt(),
+        pass: (r['pass'] as num).toInt(),
+        reg: (r['reg'] as num).toInt(),
+        gpa: (r['gpa'] as num).toDouble(),
+        status: (r['status'] ?? '') as String,
+        major: (r['major'] ?? '') as String,
+        rem: <String>{for (final c in (r['rem'] as List)) c as String},
+      );
+    }
+    final cr = <String, Course>{
+      for (final e in (m['courses'] as Map<String, dynamic>).entries)
+        e.key: Course((e.value['name'] ?? '') as String, (e.value['cr'] as num).toInt())
+    };
+    final cust = <String, String>{
+      for (final e in (m['custom'] as Map<String, dynamic>).entries) e.key: e.value as String
+    };
+    final sel = <String>{for (final x in (m['sel'] as List)) x as String};
+    final conf = <String, List<String>>{
+      for (final e in (m['conf'] as Map<String, dynamic>).entries)
+        e.key: [for (final c in (e.value as List)) c as String]
+    };
+    final name = (m['name'] ?? fallbackName) as String;
+    final id = st.insertFile(name);
+    st.setSetting('extras_$id', '1');
+    st.saveData(id, stu, cr, cust);
+    if (sel.isNotEmpty) st.saveSelection(id, sel);
+    st.saveConfirmed(id, conf);
+    return id;
+  }
+
+  Future<void> exportAllEncrypted() async {
+    final st = store;
+    if (st == null) return;
+    if (files.isEmpty) {
+      toast('لا توجد ملفات في الأرشيف لتصديرها.');
+      return;
+    }
+    if (!await askPassword(note: 'تصدير نسخة كاملة من الأرشيف يتطلب كلمة المرور في كل مرة.')) return;
+    try {
+      if (saveT != null) flush();
+      final map = {
+        'v': 2,
+        'active': activeId,
+        'files': [
+          for (final f in files.reversed) {'oldId': f.id, ...packFile(st, f.id, f.name)}
+        ],
+        'settings': {
+          for (final k in ['grad']) if (st.getSetting(k) != null) k: st.getSetting(k),
+        },
+        'log': st.recentLog(limit: 5000),
+      };
+      final enc = await encryptBytes(utf8.encode(jsonEncode(map)), _uploadPassword);
+      final d = DateTime.now();
+      final stamp =
+          '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+      final path = await FilePicker.platform.saveFile(
+        dialogTitle: 'حفظ نسخة كاملة مشفّرة من الأرشيف',
+        fileName: 'archive-$stamp.rmx',
+        type: FileType.custom,
+        allowedExtensions: ['rmx'],
+      );
+      if (path == null) return;
+      final out = path.toLowerCase().endsWith('.rmx') ? path : '$path.rmx';
+      await File(out).writeAsBytes(enc);
+      logOp('تصدير نسخة كاملة مشفّرة', '${files.length} ملف → $out');
+      toast('تم حفظ النسخة الكاملة المشفّرة: $out');
+    } catch (e) {
+      toast('تعذر التصدير: $e');
+    }
+  }
+
   Future<void> exportEncrypted(int id) async {
     final st = store;
     if (st == null) return;
@@ -1084,23 +1185,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       if (id == activeId && saveT != null) flush();
       final d = st.loadData(id);
       final name = files.firstWhere((x) => x.id == id).name;
-      final map = {
-        'v': 1,
-        'name': name,
-        'students': [
-          for (final x in d.students.values)
-            {
-              'id': x.id, 'name': x.name, 'year': x.year, 'pass': x.pass, 'reg': x.reg,
-              'gpa': x.gpa, 'status': x.status, 'major': x.major, 'rem': x.rem.toList(),
-            }
-        ],
-        'courses': {
-          for (final e in d.courses.entries) e.key: {'name': e.value.name, 'cr': e.value.cr}
-        },
-        'custom': d.custom,
-        'sel': (st.loadSelection(id) ?? <String>{}).toList(),
-        'conf': st.loadConfirmed(id),
-      };
+      final map = packFile(st, id, name);
       final enc = await encryptBytes(utf8.encode(jsonEncode(map)), _uploadPassword);
       final base = name.replaceAll(RegExp(r'\.xlsx$', caseSensitive: false), '');
       final path = await FilePicker.platform.saveFile(
@@ -1134,45 +1219,45 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       final bytes = f.bytes ?? await File(f.path!).readAsBytes();
       final plain = await decryptBytes(bytes, _uploadPassword);
       final m = jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
-      final stu = <String, Student>{};
-      for (final e in (m['students'] as List)) {
-        final r = e as Map<String, dynamic>;
-        stu[r['id'] as String] = Student(
-          id: r['id'] as String,
-          name: (r['name'] ?? '') as String,
-          year: (r['year'] as num).toInt(),
-          pass: (r['pass'] as num).toInt(),
-          reg: (r['reg'] as num).toInt(),
-          gpa: (r['gpa'] as num).toDouble(),
-          status: (r['status'] ?? '') as String,
-          major: (r['major'] ?? '') as String,
-          rem: <String>{for (final c in (r['rem'] as List)) c as String},
-        );
-      }
-      final cr = <String, Course>{
-        for (final e in (m['courses'] as Map<String, dynamic>).entries)
-          e.key: Course((e.value['name'] ?? '') as String, (e.value['cr'] as num).toInt())
-      };
-      final cust = <String, String>{
-        for (final e in (m['custom'] as Map<String, dynamic>).entries) e.key: e.value as String
-      };
-      final sel = <String>{for (final x in (m['sel'] as List)) x as String};
-      final conf = <String, List<String>>{
-        for (final e in (m['conf'] as Map<String, dynamic>).entries)
-          e.key: [for (final c in (e.value as List)) c as String]
-      };
-      final name = (m['name'] ?? f.name) as String;
       if (saveT != null) flush();
-      final id = st.insertFile(name);
-      st.setSetting('extras_$id', '1');
-      st.saveData(id, stu, cr, cust);
-      if (sel.isNotEmpty) st.saveSelection(id, sel);
-      st.saveConfirmed(id, conf);
+      if (m['files'] is List) {
+        // نسخة كاملة من الأرشيف
+        final oldActive = (m['active'] as num?)?.toInt();
+        int? newActive, last;
+        var n = 0;
+        for (final e in (m['files'] as List)) {
+          final fm = e as Map<String, dynamic>;
+          final id = unpackFile(st, fm, f.name);
+          last = id;
+          n++;
+          if (oldActive != null && (fm['oldId'] as num?)?.toInt() == oldActive) newActive = id;
+        }
+        final sets = (m['settings'] as Map<String, dynamic>?) ?? {};
+        if (sets['grad'] is String && st.getSetting('grad') == null) {
+          st.setSetting('grad', sets['grad'] as String);
+        }
+        for (final r in ((m['log'] as List?) ?? const []).reversed) {
+          final x = r as Map<String, dynamic>;
+          st.db.execute(
+              'INSERT INTO oplog(ts, file_id, file_name, action, details) VALUES (?,?,NULL,?,?)',
+              [x['ts'], x['action'], '${x['details']}${(x['file'] ?? '') == '' ? '' : ' | ${x['file']}'}']);
+        }
+        files = st.listFiles();
+        final target = newActive ?? last;
+        if (target != null) activateFile(target, log: false);
+        logOp('استيراد نسخة كاملة مشفّرة', '$n ملف');
+        toast('تم استيراد $n ملف إلى الأرشيف');
+        return;
+      }
+      final id = unpackFile(st, m, f.name);
+      final d = st.loadData(id);
+      final name = (m['name'] ?? f.name) as String;
       st.setActive(id);
       activeId = id;
       files = st.listFiles();
-      applyData(stu, cr, cust, name, sel: sel, conf: conf);
-      logOp('استيراد نسخة مشفّرة', '$name (${stu.length} طالب)');
+      applyData(d.students, d.courses, d.custom, name,
+          sel: st.loadSelection(id), conf: st.loadConfirmed(id));
+      logOp('استيراد نسخة مشفّرة', '$name (${d.students.length} طالب)');
       toast('تم استيراد الملف إلى الأرشيف وتنشيطه');
     } catch (e) {
       toast('تعذر الاستيراد: كلمة المرور غير صحيحة أو الملف تالف.');
@@ -3610,6 +3695,7 @@ class ArchivePage extends StatefulWidget {
   final VoidCallback onLock;
   final VoidCallback onShowLog;
   final ValueChanged<int> onExport;
+  final VoidCallback onExportAll;
   final VoidCallback onImport;
   const ArchivePage({
     super.key,
@@ -3617,6 +3703,7 @@ class ArchivePage extends StatefulWidget {
     required this.onLock,
     required this.onShowLog,
     required this.onExport,
+    required this.onExportAll,
     required this.onImport,
     required this.files,
     required this.activeId,
@@ -3651,7 +3738,7 @@ class _ArchivePageState extends State<ArchivePage> {
                   label: const Text('إضافة ملف جديد')),
             ]),
             const SizedBox(height: 6),
-            Row(children: [
+            Wrap(crossAxisAlignment: WrapCrossAlignment.center, spacing: 8, children: [
               if (widget.unlockedUntil != null)
                 Text(
                     'الأرشيف مفتوح حتى ${widget.unlockedUntil!.hour.toString().padLeft(2, '0')}:${widget.unlockedUntil!.minute.toString().padLeft(2, '0')}',
@@ -3664,6 +3751,10 @@ class _ArchivePageState extends State<ArchivePage> {
                   onPressed: widget.onShowLog,
                   icon: const Icon(Icons.history, size: 18),
                   label: const Text('سجل العمليات')),
+              TextButton.icon(
+                  onPressed: widget.onExportAll,
+                  icon: const Icon(Icons.inventory_2_outlined, size: 18),
+                  label: const Text('تصدير نسخة كاملة من الأرشيف')),
               TextButton.icon(
                   onPressed: widget.onImport,
                   icon: const Icon(Icons.file_open_outlined, size: 18),
