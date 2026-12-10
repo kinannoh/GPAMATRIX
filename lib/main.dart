@@ -68,6 +68,14 @@ void addItExtras(Map<String, Student> st, Map<String, Course> cr,
   }
 }
 
+const statusAr = <String, String>{
+  'Admission Operation': 'مستمر',
+  'Re-Activate': 'إعادة تفعيل',
+  'Freeze': 'تجميد',
+  'Postpone of Study': 'تأجيل دراسة',
+};
+String statusLabel(String s) => s.isEmpty ? '—' : (statusAr[s] ?? s);
+
 class Student {
   String id, name, status, major;
   int year, pass, reg;
