@@ -94,6 +94,321 @@ class Student {
   }) : rem = rem ?? <String>{};
 }
 
+// ================= البرنامج الدراسي وتوزيع الأوقات =================
+
+const List<String> kDays = ['السبت', 'الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة'];
+
+int dayIndex(String raw) {
+  final d = raw
+      .trim()
+      .replaceAll('أ', 'ا')
+      .replaceAll('إ', 'ا')
+      .replaceAll('ى', 'ي');
+  const keys = ['السبت', 'الاحد', 'الاثنين', 'الثلاثاء', 'الاربعاء', 'الخميس', 'الجمعة'];
+  return keys.indexOf(d);
+}
+
+String fmtNum(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+
+class ProgRow {
+  final String code, name, day, hall, teacher;
+  final int? cat, grp, cap;
+  final double from, to;
+  const ProgRow(this.code, this.name, this.cat, this.grp, this.cap, this.day, this.from,
+      this.to, this.hall, this.teacher);
+  Map<String, dynamic> toJson() => {
+        'code': code, 'name': name, 'cat': cat, 'grp': grp, 'cap': cap, 'day': day,
+        'from': from, 'to': to, 'hall': hall, 'teacher': teacher,
+      };
+  static ProgRow fromJson(Map<String, dynamic> m) => ProgRow(
+        m['code'] as String,
+        (m['name'] ?? '') as String,
+        (m['cat'] as num?)?.toInt(),
+        (m['grp'] as num?)?.toInt(),
+        (m['cap'] as num?)?.toInt(),
+        m['day'] as String,
+        (m['from'] as num).toDouble(),
+        (m['to'] as num).toDouble(),
+        (m['hall'] ?? '') as String,
+        (m['teacher'] ?? '') as String,
+      );
+}
+
+class Sess {
+  final int day;
+  final double from, to;
+  const Sess(this.day, this.from, this.to);
+  String get dayName => kDays[day];
+  String get time => '${fmtNum(from)} - ${fmtNum(to)}';
+  bool clashes(Sess o) => day == o.day && from < o.to && o.from < to;
+}
+
+class Section {
+  final String code, name, kind, teacher, hall; // kind: C = فئة (نظري)، G = زمرة (عملي)
+  final int num, cap;
+  final List<Sess> sessions;
+  const Section(this.code, this.name, this.kind, this.num, this.cap, this.sessions,
+      this.teacher, this.hall);
+  String get key => '$code|$kind|$num';
+}
+
+class Pick {
+  final String kind;
+  final int num;
+  const Pick(this.kind, this.num);
+}
+
+class Program {
+  final Map<String, List<Section>> byCode;
+  final int catLimit, grpLimit;
+  Program(this.byCode, this.catLimit, this.grpLimit);
+  bool get isEmpty => byCode.isEmpty;
+  int get sectionCount => byCode.values.fold(0, (a, l) => a + l.length);
+
+  Section? find(String code, String kind, int num) {
+    for (final x in byCode[code] ?? const <Section>[]) {
+      if (x.kind == kind && x.num == num) return x;
+    }
+    return null;
+  }
+
+  int limitOf(Section x) {
+    final d = x.kind == 'C' ? catLimit : grpLimit;
+    return (x.cap > 0 && x.cap < d) ? x.cap : d;
+  }
+
+  static Program build(List<ProgRow> rows, int cl, int gl) {
+    final groups = <String, List<ProgRow>>{};
+    final unnum = <String, int>{};
+    for (final r in rows) {
+      if (dayIndex(r.day) < 0) continue;
+      String kind;
+      int num;
+      if (r.cat != null) {
+        kind = 'C';
+        num = r.cat!;
+      } else if (r.grp != null) {
+        kind = 'G';
+        num = r.grp!;
+      } else {
+        kind = 'G';
+        final n = (unnum[r.code] ?? 0) + 1;
+        unnum[r.code] = n;
+        num = -n;
+      }
+      (groups['${r.code}|$kind|$num'] ??= <ProgRow>[]).add(r);
+    }
+    final by = <String, List<Section>>{};
+    groups.forEach((key, list) {
+      final parts = key.split('|');
+      final f = list.first;
+      final ss = list.map((r) => Sess(dayIndex(r.day), r.from, r.to)).toList()
+        ..sort((a, b) => a.day != b.day ? a.day - b.day : a.from.compareTo(b.from));
+      final merged = <Sess>[];
+      for (final x in ss) {
+        if (merged.isNotEmpty && merged.last.day == x.day && merged.last.to == x.from) {
+          merged[merged.length - 1] = Sess(x.day, merged.last.from, x.to);
+        } else {
+          merged.add(x);
+        }
+      }
+      var cap = 0;
+      for (final r in list) {
+        if ((r.cap ?? 0) > cap) cap = r.cap!;
+      }
+      (by[f.code] ??= <Section>[]).add(Section(f.code, f.name, parts[1],
+          int.parse(parts[2]), cap, merged, f.teacher, f.hall));
+    });
+    for (final l in by.values) {
+      l.sort((a, b) {
+        if (a.kind != b.kind) return a.kind.compareTo(b.kind);
+        return a.num.abs().compareTo(b.num.abs());
+      });
+    }
+    return Program(by, cl, gl);
+  }
+}
+
+class AssignResult {
+  final Map<String, List<Pick>> picks;
+  final List<String> warnings;
+  AssignResult(this.picks, this.warnings);
+}
+
+// يوزّع مقررات طالب على فئات وزمر دون تعارض زمني وبدون تجاوز السعة
+// counts: عدد المسجلين حاليًا في كل فئة/زمرة (دون هذا الطالب)
+AssignResult assignStudent(Program prog, List<String> codes, Map<String, int> counts) {
+  final warnings = <String>[];
+  final vars = <List<Section>>[];
+  for (final code in codes) {
+    final secs = prog.byCode[code];
+    if (secs == null || secs.isEmpty) {
+      warnings.add('$code غير موجود في البرنامج الدراسي');
+      continue;
+    }
+    for (final kind in const ['C', 'G']) {
+      final opts = secs.where((x) => x.kind == kind).toList();
+      if (opts.isNotEmpty) vars.add(opts);
+    }
+  }
+  final idx = List<int>.generate(vars.length, (i) => i)
+    ..sort((a, b) {
+      final c = vars[a].length.compareTo(vars[b].length);
+      return c != 0 ? c : a.compareTo(b);
+    });
+  final chosen = List<Section?>.filled(vars.length, null);
+  var nodes = 0;
+  bool isFree(Section x) => (counts[x.key] ?? 0) < prog.limitOf(x);
+  bool noClash(Section x) {
+    for (final c in chosen) {
+      if (c == null) continue;
+      for (final a in x.sessions) {
+        for (final b in c.sessions) {
+          if (a.clashes(b)) return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  bool dfs(int k) {
+    if (k == idx.length) return true;
+    if (++nodes > 200000) return false;
+    final v = idx[k];
+    for (final x in vars[v]) {
+      if (!isFree(x) || !noClash(x)) continue;
+      chosen[v] = x;
+      if (dfs(k + 1)) return true;
+      chosen[v] = null;
+    }
+    return false;
+  }
+
+  if (!dfs(0)) {
+    for (var i = 0; i < chosen.length; i++) {
+      chosen[i] = null;
+    }
+    for (final v in idx) {
+      Section? pick;
+      var anyFree = false;
+      for (final x in vars[v]) {
+        if (!isFree(x)) continue;
+        anyFree = true;
+        if (noClash(x)) {
+          pick = x;
+          break;
+        }
+      }
+      chosen[v] = pick;
+      if (pick == null) {
+        final f = vars[v].first;
+        final what = f.kind == 'C' ? 'الفئة' : 'الزمرة';
+        warnings.add(anyFree
+            ? '${f.code}: تعذر اختيار $what بسبب تعارض زمني'
+            : '${f.code}: اكتملت كل ${f.kind == 'C' ? 'الفئات' : 'الزمر'}');
+      }
+    }
+  }
+  final picks = <String, List<Pick>>{};
+  for (var i = 0; i < vars.length; i++) {
+    final x = chosen[i];
+    if (x == null) continue;
+    (picks[x.code] ??= <Pick>[]).add(Pick(x.kind, x.num));
+  }
+  return AssignResult(picks, warnings);
+}
+
+class SchedRow {
+  final String code, name, cat, grp, day, time;
+  const SchedRow(this.code, this.name, this.cat, this.grp, this.day, this.time);
+}
+
+List<SchedRow> scheduleRows(Program prog, List<Pick>? picks, String code, String name) {
+  final out = <SchedRow>[];
+  if (picks != null) {
+    final ps = List<Pick>.of(picks)..sort((a, b) => a.kind.compareTo(b.kind));
+    for (final p in ps) {
+      final sec = prog.find(code, p.kind, p.num);
+      if (sec == null) continue;
+      for (final x in sec.sessions) {
+        out.add(SchedRow(code, name, p.kind == 'C' ? '${p.num}' : '',
+            (p.kind == 'G' && p.num > 0) ? '${p.num}' : '', x.dayName, x.time));
+      }
+    }
+  }
+  if (out.isEmpty) out.add(SchedRow(code, name, '', '', '', ''));
+  return out;
+}
+
+String? scheduleProblem(Program prog, List<Pick>? picks, String code) {
+  if (prog.isEmpty) return null;
+  final secs = prog.byCode[code];
+  if (secs == null) return 'غير موجود في البرنامج الدراسي';
+  final kinds = secs.map((e) => e.kind).toSet();
+  final got = (picks ?? const <Pick>[]).map((e) => e.kind).toSet();
+  final miss = kinds.difference(got);
+  if (miss.isEmpty) return null;
+  final what = miss.length == 2 ? 'الفئة والزمرة' : (miss.contains('C') ? 'الفئة' : 'الزمرة');
+  return 'تعذر تحديد $what (تعارض في الوقت أو اكتمال العدد)';
+}
+
+List<ProgRow> parseProgram(List<int> bytes) {
+  int hdr(List<List<String>> r) => r.indexWhere((x) =>
+      x.any((c) => c.trim() == 'رمز المقرر') && x.any((c) => c.trim() == 'اليوم'));
+  List<List<String>>? rows;
+  try {
+    rows = readXlsx(bytes, sheetName: 'prog');
+  } catch (_) {}
+  if (rows == null || hdr(rows) < 0) {
+    rows = null;
+    for (final n in xlsxSheetNames(bytes)) {
+      try {
+        final r = readXlsx(bytes, sheetName: n);
+        if (hdr(r) >= 0) {
+          rows = r;
+          break;
+        }
+      } catch (_) {}
+    }
+  }
+  if (rows == null) {
+    throw 'لم أجد جدول البرنامج الدراسي (الأعمدة: رمز المقرر، اليوم، وقت من، وقت الى).';
+  }
+  final hi = hdr(rows);
+  final h = rows[hi].map((e) => e.trim()).toList();
+  int? col(String k) {
+    final i = h.indexOf(k);
+    return i < 0 ? null : i;
+  }
+
+  final cCode = col('رمز المقرر'), cName = col('اسم المقرر'), cCat = col('الفئة');
+  final cGrp = col('الزمرة'), cCap = col('السعة'), cDay = col('اليوم');
+  final cFrom = col('وقت من'), cTo = col('وقت الى') ?? col('وقت إلى');
+  final cHall = col('القاعة'), cTeach = col('المدرسين');
+  if (cCode == null || cDay == null || cFrom == null || cTo == null) {
+    throw 'أعمدة البرنامج الدراسي غير مكتملة (رمز المقرر، اليوم، وقت من، وقت الى).';
+  }
+  String g(List<String> r, int? c) => (c == null || c >= r.length) ? '' : r[c].trim();
+  int? iv(String v) {
+    final d = double.tryParse(v);
+    return d == null ? null : d.round();
+  }
+
+  final out = <ProgRow>[];
+  for (var i = hi + 1; i < rows.length; i++) {
+    final r = rows[i];
+    final code = g(r, cCode);
+    if (code.isEmpty || code.startsWith('#')) continue;
+    final day = g(r, cDay);
+    final f = double.tryParse(g(r, cFrom)), t = double.tryParse(g(r, cTo));
+    if (day.isEmpty || f == null || t == null || dayIndex(day) < 0) continue;
+    out.add(ProgRow(code, g(r, cName), iv(g(r, cCat)), iv(g(r, cGrp)), iv(g(r, cCap)), day,
+        f, t, g(r, cHall), g(r, cTeach)));
+  }
+  if (out.isEmpty) throw 'لم أجد أي حصة صالحة في البرنامج الدراسي.';
+  return out;
+}
+
 class Course {
   String name;
   int cr;
@@ -149,6 +464,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   bool matrixReady = false;
   Set<String>? matrixIds;
   final Map<String, List<String>> confirmedAll = {};
+  final Map<String, Map<String, List<Pick>>> assignAll = {};
+  List<ProgRow> progRows = [];
+  String programName = '';
+  int catLimit = 40, grpLimit = 20;
+  Program program = Program({}, 40, 20);
+  bool progBusy = false;
+  String? progError;
   final TextEditingController idsC = TextEditingController();
   bool ocrBusy = false;
   DateTime? unlockedUntil;
@@ -283,7 +605,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   void applyData(Map<String, Student> st, Map<String, Course> cr,
       Map<String, String> cust, String name,
-      {Set<String>? sel, Map<String, List<String>>? conf}) {
+      {Set<String>? sel,
+      Map<String, List<String>>? conf,
+      Map<String, Map<String, List<Pick>>>? assign}) {
     final selOk = sel == null ? <String>{} : sel.where(st.containsKey).toSet();
     final cnt = <String, int>{};
     for (final s in st.values) {
@@ -313,6 +637,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       confirmedAll
         ..clear()
         ..addAll(conf ?? const <String, List<String>>{});
+      assignAll
+        ..clear()
+        ..addAll(assign ?? const <String, Map<String, List<Pick>>>{});
       ocrMsg = null;
       idsC.text = selOk.join('\n');
     });
@@ -347,6 +674,119 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     } catch (e) {
       toast('تعذر حفظ المواد المؤكدة: $e');
     }
+  }
+
+  // ---------- توزيع الأوقات ----------
+  List<String> computeAssign(String sid) {
+    assignAll.remove(sid);
+    final codes = confirmedAll[sid];
+    if (codes == null || codes.isEmpty || program.isEmpty || !students.containsKey(sid)) {
+      return [];
+    }
+    final counts = <String, int>{};
+    for (final e in assignAll.values) {
+      for (final c in e.entries) {
+        for (final k in c.value) {
+          final key = '${c.key}|${k.kind}|${k.num}';
+          counts[key] = (counts[key] ?? 0) + 1;
+        }
+      }
+    }
+    final r = assignStudent(program, codes, counts);
+    if (r.picks.isNotEmpty) assignAll[sid] = r.picks;
+    return r.warnings;
+  }
+
+  void assignAndSave(String sid, {bool announce = true}) {
+    final w = computeAssign(sid);
+    try {
+      if (store != null && activeId != null) {
+        store!.saveAssignStudent(activeId!, sid, assignAll[sid]);
+      }
+    } catch (e) {
+      toast('تعذر حفظ توزيع الأوقات: $e');
+    }
+    setState(() {});
+    final st = students[sid];
+    if (confirmedAll[sid] != null && !program.isEmpty) {
+      logOp('توزيع أوقات طالب', '$sid ${st?.name ?? ''}${w.isEmpty ? '' : ' | ${w.join('، ')}'}');
+    }
+    if (announce && w.isNotEmpty) toast(w.join(' • '));
+  }
+
+  void rebuildAssignments() {
+    assignAll.clear();
+    for (final sid in confirmedAll.keys.toList()) {
+      computeAssign(sid);
+    }
+    try {
+      if (store != null && activeId != null) store!.saveAssignAll(activeId!, assignAll);
+    } catch (_) {}
+    setState(() {});
+  }
+
+  void fillMissingAssign() {
+    if (program.isEmpty) return;
+    var changed = false;
+    for (final sid in confirmedAll.keys.toList()) {
+      if (assignAll[sid] == null) {
+        computeAssign(sid);
+        if (assignAll[sid] != null) {
+          changed = true;
+          try {
+            if (store != null && activeId != null) {
+              store!.saveAssignStudent(activeId!, sid, assignAll[sid]);
+            }
+          } catch (_) {}
+        }
+      }
+    }
+    if (changed) setState(() {});
+  }
+
+  Future<void> pickProgram() async {
+    final res = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['xlsx'],
+      withData: true,
+    );
+    if (res == null || res.files.isEmpty) return;
+    setState(() {
+      progBusy = true;
+      progError = null;
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    try {
+      final f = res.files.first;
+      final bytes = f.bytes ?? await File(f.path!).readAsBytes();
+      final rows = parseProgram(bytes);
+      store?.saveProgram(rows, f.name);
+      progRows = rows;
+      programName = f.name;
+      program = Program.build(rows, catLimit, grpLimit);
+      progBusy = false;
+      rebuildAssignments();
+      logOp('رفع البرنامج الدراسي',
+          '${f.name}: ${program.byCode.length} مقرر، ${program.sectionCount} فئة/زمرة');
+      toast('تم تحميل البرنامج الدراسي وإعادة توزيع أوقات الطلاب المؤكدين');
+    } catch (e) {
+      setState(() {
+        progBusy = false;
+        progError = 'تعذرت قراءة البرنامج الدراسي: $e';
+      });
+    }
+  }
+
+  void setLimits(int cat, int grp) {
+    catLimit = cat;
+    grpLimit = grp;
+    try {
+      store?.setSetting('limits', jsonEncode({'cat': cat, 'grp': grp}));
+    } catch (_) {}
+    program = Program.build(progRows, cat, grp);
+    rebuildAssignments();
+    logOp('تعديل حدود التسجيل', 'الفئة $cat | الزمرة $grp');
+    toast('تم حفظ الحدود وإعادة توزيع الأوقات');
   }
 
   Future<void> showLog() async {
@@ -402,6 +842,17 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           };
         }
       } catch (_) {}
+      try {
+        progRows = st.loadProgram();
+        programName = st.getSetting('program_name') ?? '';
+        final lm = st.getSetting('limits');
+        if (lm != null) {
+          final m = jsonDecode(lm) as Map<String, dynamic>;
+          catLimit = (m['cat'] as num?)?.toInt() ?? 40;
+          grpLimit = (m['grp'] as num?)?.toInt() ?? 20;
+        }
+        program = Program.build(progRows, catLimit, grpLimit);
+      } catch (_) {}
       files = st.listFiles();
       final a = st.activeId();
       if (a != null) {
@@ -456,6 +907,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     activeId = id;
     files = store!.listFiles();
     applyData(st, cr, {}, name, sel: prevSel, conf: prevConf);
+    rebuildAssignments();
     logOp('إضافة ملف إلى الأرشيف', '$name (${st.length} طالب)');
     if (prevSel != null && prevSel.isNotEmpty) {
       final kept = prevSel.where(st.containsKey).length;
@@ -481,7 +933,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     files = s.listFiles();
     final f = files.firstWhere((x) => x.id == id);
     applyData(d.students, d.courses, d.custom, f.name,
-        sel: s.loadSelection(id), conf: s.loadConfirmed(id));
+        sel: s.loadSelection(id), conf: s.loadConfirmed(id), assign: s.loadAssign(id));
+    fillMissingAssign();
     if (log) logOp('تنشيط ملف', f.name);
   }
 
@@ -505,6 +958,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         courses.clear();
         custom.clear();
         confirmedAll.clear();
+        assignAll.clear();
         matrixIds = null;
         matrixReady = false;
         loaded = false;
@@ -725,6 +1179,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   dirty();
                   saveSel();
                   saveConf();
+                  assignAndSave(delId, announce: false);
                   logOp('حذف طالب', '$delId $delNm');
                   Navigator.pop(ctx);
                   toast('تم حذف الطالب');
@@ -788,6 +1243,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 dirty();
                 saveSel();
                 saveConf();
+                if (oldId != null && oldId != nid) {
+                  assignAndSave(oldId, announce: false);
+                  assignAndSave(nid, announce: false);
+                }
                 logOp(isNew ? 'إضافة طالب' : 'تعديل بيانات طالب',
                     '$nid $nm | معدل ${g.toStringAsFixed(2)} | منجزة $p | مسجلة $r | سنة $year | $mj');
                 Navigator.pop(ctx);
@@ -960,7 +1419,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     return DefaultTabController(
-      length: 4,
+      length: 5,
       child: Scaffold(
         appBar: AppBar(
           title: const Text('برنامج طلابي'),
@@ -991,6 +1450,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             Tab(text: 'المصفوفة'),
             Tab(text: 'حساب المعدل'),
             Tab(text: 'تجهيز جدول جديد للطالب'),
+            Tab(text: 'البرنامج الدراسي'),
             Tab(text: 'الأرشيف'),
           ]),
         ),
@@ -1011,7 +1471,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 ready: loaded && matrixIds != null,
                 confirmed: confirmedAll,
                 onChanged: saveConf,
-                onLog: logOp),
+                onLog: logOp,
+                program: program,
+                assign: assignAll,
+                onAssign: assignAndSave),
+            ProgramPage(
+                program: program,
+                fileName: programName,
+                busy: progBusy,
+                error: progError,
+                onUpload: pickProgram,
+                catLimit: catLimit,
+                grpLimit: grpLimit,
+                onLimits: setLimits),
             !unlocked
                 ? lockView()
                 : ArchivePage(
@@ -1156,6 +1628,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           for (final k in ['grad']) if (st.getSetting(k) != null) k: st.getSetting(k),
         },
         'log': st.recentLog(limit: 5000),
+        'program': {
+          'name': programName,
+          'cat': catLimit,
+          'grp': grpLimit,
+          'rows': [for (final r in progRows) r.toJson()],
+        },
       };
       final enc = await encryptBytes(utf8.encode(jsonEncode(map)), _uploadPassword);
       final d = DateTime.now();
@@ -1235,6 +1713,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         final sets = (m['settings'] as Map<String, dynamic>?) ?? {};
         if (sets['grad'] is String && st.getSetting('grad') == null) {
           st.setSetting('grad', sets['grad'] as String);
+        }
+        final pg = m['program'];
+        if (pg is Map<String, dynamic> && (pg['rows'] as List).isNotEmpty) {
+          final rows = [
+            for (final r in (pg['rows'] as List)) ProgRow.fromJson(r as Map<String, dynamic>)
+          ];
+          progRows = rows;
+          programName = (pg['name'] ?? '') as String;
+          catLimit = (pg['cat'] as num?)?.toInt() ?? 40;
+          grpLimit = (pg['grp'] as num?)?.toInt() ?? 20;
+          program = Program.build(rows, catLimit, grpLimit);
+          st.saveProgram(rows, programName);
+          st.setSetting('limits', jsonEncode({'cat': catLimit, 'grp': grpLimit}));
         }
         for (final r in ((m['log'] as List?) ?? const []).reversed) {
           final x = r as Map<String, dynamic>;
@@ -2074,6 +2565,13 @@ class Store {
     db.execute('''CREATE TABLE IF NOT EXISTS extra_state(
       student_id TEXT NOT NULL, code TEXT NOT NULL, rem INTEGER NOT NULL,
       PRIMARY KEY(student_id, code))''');
+    db.execute('''CREATE TABLE IF NOT EXISTS schedule(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, name TEXT, cat INTEGER,
+      grp INTEGER, cap INTEGER, day TEXT, t_from REAL, t_to REAL, hall TEXT, teacher TEXT)''');
+    db.execute('''CREATE TABLE IF NOT EXISTS assign(
+      file_id INTEGER NOT NULL, student_id TEXT NOT NULL, code TEXT NOT NULL,
+      kind TEXT NOT NULL, num INTEGER NOT NULL,
+      PRIMARY KEY(file_id, student_id, code, kind))''');
     db.execute('''CREATE TABLE IF NOT EXISTS oplog(
       id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, file_id INTEGER,
       file_name TEXT, action TEXT NOT NULL, details TEXT)''');
@@ -2121,6 +2619,86 @@ class Store {
     final out = <String, Map<String, bool>>{};
     for (final r in db.select('SELECT student_id, code, rem FROM extra_state')) {
       (out[r['student_id'] as String] ??= {})[r['code'] as String] = (r['rem'] as int) == 1;
+    }
+    return out;
+  }
+
+  void saveProgram(List<ProgRow> rows, String name) {
+    db.execute('BEGIN');
+    try {
+      db.execute('DELETE FROM schedule');
+      final p = db.prepare(
+          'INSERT INTO schedule(code,name,cat,grp,cap,day,t_from,t_to,hall,teacher) VALUES (?,?,?,?,?,?,?,?,?,?)');
+      for (final r in rows) {
+        p.execute([r.code, r.name, r.cat, r.grp, r.cap, r.day, r.from, r.to, r.hall, r.teacher]);
+      }
+      p.dispose();
+      db.execute('COMMIT');
+    } catch (e) {
+      db.execute('ROLLBACK');
+      rethrow;
+    }
+    setSetting('program_name', name);
+  }
+
+  List<ProgRow> loadProgram() {
+    return [
+      for (final r in db.select('SELECT * FROM schedule ORDER BY id'))
+        ProgRow(
+          r['code'] as String,
+          (r['name'] ?? '') as String,
+          r['cat'] as int?,
+          r['grp'] as int?,
+          r['cap'] as int?,
+          (r['day'] ?? '') as String,
+          ((r['t_from'] ?? 0) as num).toDouble(),
+          ((r['t_to'] ?? 0) as num).toDouble(),
+          (r['hall'] ?? '') as String,
+          (r['teacher'] ?? '') as String,
+        )
+    ];
+  }
+
+  void saveAssignStudent(int fileId, String sid, Map<String, List<Pick>>? a) {
+    db.execute('DELETE FROM assign WHERE file_id = ? AND student_id = ?', [fileId, sid]);
+    if (a == null) return;
+    final p = db.prepare(
+        'INSERT OR REPLACE INTO assign(file_id, student_id, code, kind, num) VALUES (?,?,?,?,?)');
+    for (final e in a.entries) {
+      for (final k in e.value) {
+        p.execute([fileId, sid, e.key, k.kind, k.num]);
+      }
+    }
+    p.dispose();
+  }
+
+  void saveAssignAll(int fileId, Map<String, Map<String, List<Pick>>> all) {
+    db.execute('BEGIN');
+    try {
+      db.execute('DELETE FROM assign WHERE file_id = ?', [fileId]);
+      final p = db.prepare(
+          'INSERT OR REPLACE INTO assign(file_id, student_id, code, kind, num) VALUES (?,?,?,?,?)');
+      for (final s in all.entries) {
+        for (final e in s.value.entries) {
+          for (final k in e.value) {
+            p.execute([fileId, s.key, e.key, k.kind, k.num]);
+          }
+        }
+      }
+      p.dispose();
+      db.execute('COMMIT');
+    } catch (e) {
+      db.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
+  Map<String, Map<String, List<Pick>>> loadAssign(int fileId) {
+    final out = <String, Map<String, List<Pick>>>{};
+    for (final r in db.select(
+        'SELECT student_id, code, kind, num FROM assign WHERE file_id = ?', [fileId])) {
+      ((out[r['student_id'] as String] ??= {})[r['code'] as String] ??= <Pick>[])
+          .add(Pick(r['kind'] as String, r['num'] as int));
     }
     return out;
   }
@@ -2198,7 +2776,7 @@ class Store {
   }
 
   void deleteFile(int id) {
-    for (final t in ['remaining', 'students', 'courses', 'selection', 'confirmed']) {
+    for (final t in ['remaining', 'students', 'courses', 'selection', 'confirmed', 'assign']) {
       db.execute('DELETE FROM $t WHERE file_id = ?', [id]);
     }
     db.execute('DELETE FROM files WHERE id = ?', [id]);
@@ -2337,7 +2915,18 @@ String _unxml(String s) => s.replaceAllMapped(
     );
 
 /// يقرأ أول ورقة في ملف xlsx ويعيدها كصفوف من النصوص.
-List<List<String>> readXlsx(List<int> bytes) {
+List<String> xlsxSheetNames(List<int> bytes) {
+  final files = unzip(bytes);
+  final wb = files['xl/workbook.xml'];
+  if (wb == null) return [];
+  final wx = utf8.decode(wb, allowMalformed: true);
+  return [
+    for (final sm in RegExp(r'<sheet\b[^>]*?/?>').allMatches(wx))
+      _unxml(RegExp(r'\bname="([^"]*)"').firstMatch(sm.group(0)!)?.group(1) ?? '')
+  ];
+}
+
+List<List<String>> readXlsx(List<int> bytes, {String? sheetName}) {
   final files = unzip(bytes);
   final shared = <String>[];
   final ss = files['xl/sharedStrings.xml'];
@@ -2357,17 +2946,31 @@ List<List<String>> readXlsx(List<int> bytes) {
   final wb = files['xl/workbook.xml'], rel = files['xl/_rels/workbook.xml.rels'];
   if (wb != null && rel != null) {
     final wx = utf8.decode(wb, allowMalformed: true);
-    final m = RegExp(r'<sheet\b[^>]*?r:id="([^"]+)"').firstMatch(wx);
-    if (m != null) {
+    String? rid;
+    for (final sm in RegExp(r'<sheet\b[^>]*?/?>').allMatches(wx)) {
+      final tag = sm.group(0)!;
+      final nm = _unxml(RegExp(r'\bname="([^"]*)"').firstMatch(tag)?.group(1) ?? '');
+      final id = RegExp(r'r:id="([^"]+)"').firstMatch(tag)?.group(1);
+      if (id == null) continue;
+      if (sheetName == null || nm.trim() == sheetName.trim()) {
+        rid = id;
+        break;
+      }
+    }
+    if (rid == null && sheetName != null) throw 'لم أجد الورقة $sheetName';
+    if (rid != null) {
       final rx = utf8.decode(rel, allowMalformed: true);
       for (final r in RegExp(r'<Relationship\b[^>]*>').allMatches(rx)) {
         final tag = r.group(0)!;
-        if (tag.contains('Id="${m.group(1)}"')) {
+        if (tag.contains('Id="$rid"')) {
           final t = RegExp(r'Target="([^"]+)"').firstMatch(tag)?.group(1);
           if (t != null) sheetPath = t.startsWith('/') ? t.substring(1) : 'xl/$t';
         }
       }
     }
+  }
+  if (sheetName != null && (sheetPath == null || !files.containsKey(sheetPath))) {
+    throw 'لم أجد الورقة $sheetName';
   }
   if (sheetPath == null || !files.containsKey(sheetPath)) {
     final names = files.keys
@@ -2564,7 +3167,8 @@ String _wCell(int w, List<String> pars, {int span = 1, String? fill}) =>
 String _wRow(List<String> cells) =>
     '<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="420" w:hRule="atLeast"/></w:trPr>${cells.join()}</w:tr>';
 
-Uint8List buildDocx(List<MapEntry<Student, List<String>>> items, Map<String, Course> courses) {
+Uint8List buildDocx(List<MapEntry<Student, List<String>>> items, Map<String, Course> courses,
+    List<SchedRow> Function(Student, String) rowsFor) {
   const w = [1440, 3300, 750, 750, 2110, 2110];
   const total = 10460;
   const bd = '<w:{n} w:val="single" w:sz="6" w:space="0" w:color="000000"/>';
@@ -2590,14 +3194,16 @@ Uint8List buildDocx(List<MapEntry<Student, List<String>>> items, Map<String, Cou
     ]));
     for (final c in e.value) {
       final n = courses[c]?.name ?? '';
-      rows.write(_wRow([
-        _wCell(w[0], [_wPar(c)]),
-        _wCell(w[1], [_wPar(n.isEmpty ? c : n)]),
-        _wCell(w[2], [_wPar('')]),
-        _wCell(w[3], [_wPar('')]),
-        _wCell(w[4], [_wPar('')]),
-        _wCell(w[5], [_wPar('')]),
-      ]));
+      for (final r in rowsFor(s, c)) {
+        rows.write(_wRow([
+          _wCell(w[0], [_wPar(c)]),
+          _wCell(w[1], [_wPar(n.isEmpty ? c : n)]),
+          _wCell(w[2], [_wPar(r.cat)]),
+          _wCell(w[3], [_wPar(r.grp)]),
+          _wCell(w[4], [_wPar(r.day)]),
+          _wCell(w[5], [_wPar(r.time)]),
+        ]));
+      }
     }
     body.write('<w:tbl><w:tblPr><w:bidiVisual/><w:tblW w:w="$total" w:type="dxa"/>'
         '<w:tblBorders>$borders</w:tblBorders><w:tblLayout w:type="fixed"/></w:tblPr>'
@@ -3312,6 +3918,9 @@ class PickPage extends StatefulWidget {
   final Map<String, List<String>> confirmed;
   final VoidCallback onChanged;
   final void Function(String action, String details) onLog;
+  final Program program;
+  final Map<String, Map<String, List<Pick>>> assign;
+  final void Function(String sid) onAssign;
   const PickPage({
     super.key,
     required this.students,
@@ -3320,6 +3929,9 @@ class PickPage extends StatefulWidget {
     required this.confirmed,
     required this.onChanged,
     required this.onLog,
+    required this.program,
+    required this.assign,
+    required this.onAssign,
   });
   @override
   State<PickPage> createState() => _PickPageState();
@@ -3347,9 +3959,12 @@ class _PickPageState extends State<PickPage> {
   static const double pageAvail = 960;
   static const double headRows = 46 + 38 + 18;
 
-  double rowEst(String c) {
+  List<SchedRow> rowsOf(String sid, String c) => scheduleRows(
+      widget.program, widget.assign[sid]?[c], c, widget.courses[c]?.name ?? '');
+
+  double rowEst(String sid, String c) {
     final n = widget.courses[c]?.name ?? '';
-    return n.length > 26 ? 64 : 42;
+    return rowsOf(sid, c).length * (n.length > 26 ? 64.0 : 42.0);
   }
 
   List<List<PdfBlock>> paginate(List<MapEntry<Student, List<String>>> items) {
@@ -3358,18 +3973,18 @@ class _PickPageState extends State<PickPage> {
     for (final e in items) {
       final codes = List<String>.of(e.value);
       while (codes.isNotEmpty) {
-        if (used + headRows + rowEst(codes.first) > pageAvail && pages.last.isNotEmpty) {
+        if (used + headRows + rowEst(e.key.id, codes.first) > pageAvail && pages.last.isNotEmpty) {
           pages.add([]);
           used = 0;
         }
         final take = <String>[];
         var h = headRows;
-        while (codes.isNotEmpty && used + h + rowEst(codes.first) <= pageAvail) {
-          h += rowEst(codes.first);
+        while (codes.isNotEmpty && used + h + rowEst(e.key.id, codes.first) <= pageAvail) {
+          h += rowEst(e.key.id, codes.first);
           take.add(codes.removeAt(0));
         }
         if (take.isEmpty) {
-          h += rowEst(codes.first);
+          h += rowEst(e.key.id, codes.first);
           take.add(codes.removeAt(0));
         }
         pages.last.add(PdfBlock(e.key, take));
@@ -3434,16 +4049,17 @@ class _PickPageState extends State<PickPage> {
           ]),
         ),
         for (final c in b.codes)
-          IntrinsicHeight(
-            child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-              cell(wCode, txt(c), minH: 42),
-              cell(wName, txt(widget.courses[c]?.name ?? ''), minH: 42),
-              cell(wGrp, txt(''), minH: 42),
-              cell(wGrp, txt(''), minH: 42),
-              cell(wDay, txt(''), minH: 42),
-              cell(wDay, txt(''), minH: 42),
-            ]),
-          ),
+          for (final r in rowsOf(b.s.id, c))
+            IntrinsicHeight(
+              child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                cell(wCode, txt(c), minH: 42),
+                cell(wName, txt(widget.courses[c]?.name ?? ''), minH: 42),
+                cell(wGrp, txt(r.cat), minH: 42),
+                cell(wGrp, txt(r.grp), minH: 42),
+                cell(wDay, txt(r.day), minH: 42),
+                cell(wDay, txt(r.time), minH: 42),
+              ]),
+            ),
       ]),
     );
   }
@@ -3520,11 +4136,58 @@ class _PickPageState extends State<PickPage> {
     }
   }
 
+  Widget schedulePreview(Student s, List<String> codes, ThemeData t) {
+    final cs = t.colorScheme;
+    if (widget.program.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 10),
+        child: Text(
+            'لتعبئة الفئة والزمرة واليوم والوقت تلقائيًا ارفع البرنامج الدراسي من تبويب «البرنامج الدراسي».',
+            style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
+      );
+    }
+    final tiles = <Widget>[];
+    for (final c in codes) {
+      final problem = scheduleProblem(widget.program, widget.assign[s.id]?[c], c);
+      final rows = rowsOf(s.id, c);
+      final nm = (widget.courses[c]?.name ?? '').isEmpty ? c : widget.courses[c]!.name;
+      tiles.add(ListTile(
+        dense: true,
+        title: Text('$c  •  $nm'),
+        subtitle: problem != null
+            ? Text(problem, style: TextStyle(color: cs.error))
+            : Text([
+                for (final r in rows)
+                  [
+                    if (r.cat.isNotEmpty) 'فئة ${r.cat}',
+                    if (r.grp.isNotEmpty) 'زمرة ${r.grp}',
+                    '${r.day} ${r.time}',
+                  ].join(' • ')
+              ].join('\n')),
+      ));
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+              child: Text('الفئات والأوقات الموزَّعة', style: t.textTheme.titleSmall),
+            ),
+            ...tiles,
+          ]),
+        ),
+      ),
+    );
+  }
+
   Future<void> exportDocx(List<MapEntry<Student, List<String>>> items, String fileName) async {
     if (items.isEmpty) return;
     setState(() => busy = true);
     try {
-      final bytes = buildDocx(items, widget.courses);
+      final bytes = buildDocx(items, widget.courses, (st, c) => rowsOf(st.id, c));
       final path = await FilePicker.platform.saveFile(
         dialogTitle: 'حفظ ملف Word',
         fileName: fileName,
@@ -3627,7 +4290,13 @@ class _PickPageState extends State<PickPage> {
                   FilledButton.icon(
                     onPressed: chosen.isEmpty
                         ? null
-                        : () => setState(() => widget.confirmed[s.id] = List<String>.of(chosen)),
+                        : () {
+                            setState(() => widget.confirmed[s.id] = List<String>.of(chosen));
+                            widget.onChanged();
+                            widget.onAssign(s.id);
+                            widget.onLog('تأكيد مواد طالب',
+                                '${s.id} ${s.name}: ${chosen.map((c) => (widget.courses[c]?.name ?? '').isNotEmpty ? widget.courses[c]!.name : c).join('، ')}');
+                          },
                     icon: const Icon(Icons.check_circle_outline),
                     label: Text(conf != null ? 'تحديث التأكيد' : 'تأكيد المواد'),
                   )
@@ -3640,6 +4309,7 @@ class _PickPageState extends State<PickPage> {
                       onPressed: () {
                         setState(() => widget.confirmed.remove(s.id));
                         widget.onChanged();
+                        widget.onAssign(s.id);
                         widget.onLog('إلغاء تأكيد مواد', '${s.id} ${s.name}');
                       },
                       child: const Text('إلغاء التأكيد')),
@@ -3663,6 +4333,7 @@ class _PickPageState extends State<PickPage> {
               Text(
                   'أكّد المواد أولًا ثم صدّر. يحتوي الملف على جدول لكل طالب (الاسم والرقم الجامعي والمقررات)، وتبقى خانات المرشد الأكاديمي والفئة والزمرة واليوم والوقت فارغة لتعبئتها بعد الطباعة.',
                   style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
+              if (isConfirmed) schedulePreview(s, conf!, t),
             ],
             if (confIds.isNotEmpty) ...[
               const SizedBox(height: 18),
@@ -3687,6 +4358,7 @@ class _PickPageState extends State<PickPage> {
                           onPressed: () {
                             setState(() => widget.confirmed.remove(id));
                             widget.onChanged();
+                            widget.onAssign(id);
                             widget.onLog('إلغاء تأكيد مواد', '$id ${widget.students[id]?.name ?? ''}');
                           },
                         ),
@@ -3714,6 +4386,167 @@ class _PickPageState extends State<PickPage> {
             ],
           ],
         ),
+      ),
+    );
+  }
+}
+
+// ================= صفحة البرنامج الدراسي =================
+
+class ProgramPage extends StatefulWidget {
+  final Program program;
+  final String fileName;
+  final bool busy;
+  final String? error;
+  final VoidCallback onUpload;
+  final int catLimit, grpLimit;
+  final void Function(int cat, int grp) onLimits;
+  const ProgramPage({
+    super.key,
+    required this.program,
+    required this.fileName,
+    required this.busy,
+    required this.error,
+    required this.onUpload,
+    required this.catLimit,
+    required this.grpLimit,
+    required this.onLimits,
+  });
+  @override
+  State<ProgramPage> createState() => _ProgramPageState();
+}
+
+class _ProgramPageState extends State<ProgramPage> {
+  final qC = TextEditingController();
+  late final TextEditingController catC = TextEditingController(text: '${widget.catLimit}');
+  late final TextEditingController grpC = TextEditingController(text: '${widget.grpLimit}');
+
+  @override
+  void dispose() {
+    qC.dispose();
+    catC.dispose();
+    grpC.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context);
+    final cs = t.colorScheme;
+    final p = widget.program;
+    final q = qC.text.trim().toLowerCase();
+    final codes = p.byCode.keys.where((c) {
+      if (q.isEmpty) return true;
+      final n = p.byCode[c]!.first.name.toLowerCase();
+      return c.toLowerCase().contains(q) || n.contains(q);
+    }).toList()
+      ..sort();
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 860),
+        child: ListView(padding: const EdgeInsets.all(16), children: [
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(18),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                Text('البرنامج الدراسي للفصل', style: t.textTheme.titleMedium),
+                const SizedBox(height: 6),
+                Text(
+                    'ارفع ملف الإكسل الذي فيه ورقة «prog» (رمز المقرر، الفئة، الزمرة، السعة، اليوم، وقت من، وقت الى). '
+                    'عند تأكيد مواد طالب يوزّع البرنامج فئاته وزمره تلقائيًا بلا تعارض زمني، ويملأ الجدول بالأيام والأوقات.',
+                    style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
+                const SizedBox(height: 12),
+                Wrap(spacing: 12, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+                  FilledButton.icon(
+                    onPressed: widget.busy ? null : widget.onUpload,
+                    icon: widget.busy
+                        ? const SizedBox(
+                            width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.event_note),
+                    label: Text(p.isEmpty ? 'رفع البرنامج الدراسي' : 'استبدال البرنامج الدراسي'),
+                  ),
+                  if (!p.isEmpty)
+                    Text('${widget.fileName}  •  ${p.byCode.length} مقرر  •  ${p.sectionCount} فئة/زمرة'),
+                ]),
+                if (widget.error != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: Text(widget.error!, style: TextStyle(color: cs.error)),
+                  ),
+                const Divider(height: 28),
+                Text('الحد الأعلى للتسجيل', style: t.textTheme.titleSmall),
+                const SizedBox(height: 4),
+                Text(
+                    'عند وصول الفئة أو الزمرة إلى الحد يُنقل الطالب إلى فئة أو زمرة أخرى. وإذا كانت سعة الفئة أو الزمرة في الملف أقل من الحد فتُعتمد السعة.',
+                    style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
+                const SizedBox(height: 10),
+                Wrap(spacing: 12, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+                  SizedBox(
+                      width: 140,
+                      child: TextField(
+                          controller: catC,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(
+                              labelText: 'حد الفئة', border: OutlineInputBorder(), isDense: true))),
+                  SizedBox(
+                      width: 140,
+                      child: TextField(
+                          controller: grpC,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(
+                              labelText: 'حد الزمرة', border: OutlineInputBorder(), isDense: true))),
+                  FilledButton.tonal(
+                    onPressed: () {
+                      final c = int.tryParse(catC.text.trim()), g = int.tryParse(grpC.text.trim());
+                      if (c == null || g == null || c <= 0 || g <= 0) {
+                        ScaffoldMessenger.of(context)
+                            .showSnackBar(const SnackBar(content: Text('أدخل رقمين صحيحين أكبر من صفر')));
+                        return;
+                      }
+                      widget.onLimits(c, g);
+                    },
+                    child: const Text('حفظ الحدود'),
+                  ),
+                ]),
+              ]),
+            ),
+          ),
+          if (!p.isEmpty) ...[
+            const SizedBox(height: 12),
+            TextField(
+              controller: qC,
+              onChanged: (_) => setState(() {}),
+              decoration: const InputDecoration(
+                  prefixIcon: Icon(Icons.search),
+                  hintText: 'ابحث برمز المقرر أو اسمه',
+                  border: OutlineInputBorder(),
+                  isDense: true),
+            ),
+            const SizedBox(height: 8),
+            for (final c in codes)
+              Card(
+                child: ExpansionTile(
+                  title: Text('$c  •  ${p.byCode[c]!.first.name}'),
+                  subtitle: Text(
+                      'فئات: ${p.byCode[c]!.where((x) => x.kind == 'C').length}  •  زمر: ${p.byCode[c]!.where((x) => x.kind == 'G').length}'),
+                  children: [
+                    for (final x in p.byCode[c]!)
+                      ListTile(
+                        dense: true,
+                        title: Text(x.kind == 'C'
+                            ? 'فئة ${x.num}'
+                            : (x.num > 0 ? 'زمرة ${x.num}' : 'حصة')),
+                        subtitle: Text(
+                            '${x.sessions.map((e) => '${e.dayName} ${e.time}').join('  +  ')}'
+                            '${x.teacher.isEmpty ? '' : '\nالمدرس: ${x.teacher}'}'),
+                        trailing: Text(x.cap > 0 ? 'السعة ${x.cap}' : ''),
+                      ),
+                  ],
+                ),
+              ),
+          ],
+        ]),
       ),
     );
   }
