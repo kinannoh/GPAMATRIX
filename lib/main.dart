@@ -2731,12 +2731,14 @@ class StudentSearch extends StatefulWidget {
   final String? selectedId;
   final ValueChanged<String> onSelect;
   final bool gradFilter;
+  final bool showGpa;
   const StudentSearch({
     super.key,
     required this.students,
     required this.selectedId,
     required this.onSelect,
     this.gradFilter = false,
+    this.showGpa = false,
   });
   @override
   State<StudentSearch> createState() => _StudentSearchState();
@@ -2833,7 +2835,9 @@ class _StudentSearchState extends State<StudentSearch> {
                 selected: x.id == widget.selectedId,
                 selectedTileColor: t.colorScheme.primaryContainer,
                 leading: Text(x.id, style: const TextStyle(fontWeight: FontWeight.w600)),
-                title: Text(x.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                title: widget.showGpa
+                    ? nameWithGpa(x)
+                    : Text(x.name, maxLines: 1, overflow: TextOverflow.ellipsis),
                 trailing: isGrad(x) ? gradBadge() : null,
                 onTap: () => widget.onSelect(x.id),
               );
@@ -2861,6 +2865,39 @@ int gradDefault = 151;
 Map<String, int> gradByMajor = {};
 int gradFor(String major) => gradByMajor[major] ?? gradDefault;
 bool isGrad(Student s) => s.pass + s.reg >= gradFor(s.major);
+
+// الاسم مع المعدل الجامعي؛ وإذا كان المعدل أقل من 2 يُضاء الاسم بالأحمر
+Widget nameWithGpa(Student x) {
+  final low = x.gpa < 2;
+  return Row(children: [
+    Flexible(
+      child: Container(
+        padding: low ? const EdgeInsets.symmetric(horizontal: 8, vertical: 2) : null,
+        decoration: low
+            ? BoxDecoration(
+                color: const Color(0x22FF1744),
+                borderRadius: BorderRadius.circular(6),
+                boxShadow: const [
+                  BoxShadow(color: Color(0xAAFF1744), blurRadius: 10, spreadRadius: 1)
+                ],
+              )
+            : null,
+        child: Text(x.name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: low
+                ? const TextStyle(color: Color(0xFFD50000), fontWeight: FontWeight.w700)
+                : null),
+      ),
+    ),
+    const SizedBox(width: 10),
+    Text('المعدل ${x.gpa.toStringAsFixed(2)}',
+        style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: low ? const Color(0xFFD50000) : null)),
+  ]);
+}
 
 Widget gradBadge() => Row(mainAxisSize: MainAxisSize.min, children: [
       Container(
@@ -3538,7 +3575,8 @@ class _PickPageState extends State<PickPage> {
                 students: widget.students,
                 selectedId: selId,
                 onSelect: select,
-                gradFilter: true),
+                gradFilter: true,
+                showGpa: true),
             if (s != null) ...[
               const SizedBox(height: 14),
               studentCard(t, s),
@@ -3640,8 +3678,7 @@ class _PickPageState extends State<PickPage> {
                         dense: true,
                         contentPadding: EdgeInsets.zero,
                         leading: Text(id, style: const TextStyle(fontWeight: FontWeight.w600)),
-                        title: Text(widget.students[id]!.name,
-                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                        title: nameWithGpa(widget.students[id]!),
                         subtitle: Text('${widget.confirmed[id]!.length} مقرر'),
                         onTap: () => select(id),
                         trailing: IconButton(
