@@ -108,7 +108,7 @@ int dayIndex(String raw) {
   return keys.indexOf(d);
 }
 
-String fmtNum(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+String fmtHour(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toString();
 
 class ProgRow {
   final String code, name, day, hall, teacher;
@@ -139,7 +139,7 @@ class Sess {
   final double from, to;
   const Sess(this.day, this.from, this.to);
   String get dayName => kDays[day];
-  String get time => '${fmtNum(from)} - ${fmtNum(to)}';
+  String get time => '${fmtHour(from)} - ${fmtHour(to)}';
   bool clashes(Sess o) => day == o.day && from < o.to && o.from < to;
 }
 
@@ -1474,7 +1474,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 onLog: logOp,
                 program: program,
                 assign: assignAll,
-                onAssign: assignAndSave),
+                onAssign: assignAndSave,
+                universe: universeFor),
             ProgramPage(
                 program: program,
                 fileName: programName,
@@ -3921,6 +3922,7 @@ class PickPage extends StatefulWidget {
   final Program program;
   final Map<String, Map<String, List<Pick>>> assign;
   final void Function(String sid) onAssign;
+  final List<String> Function(String major) universe;
   const PickPage({
     super.key,
     required this.students,
@@ -3932,6 +3934,7 @@ class PickPage extends StatefulWidget {
     required this.program,
     required this.assign,
     required this.onAssign,
+    required this.universe,
   });
   @override
   State<PickPage> createState() => _PickPageState();
@@ -4213,7 +4216,11 @@ class _PickPageState extends State<PickPage> {
     final cs = t.colorScheme;
     final s = selId == null ? null : widget.students[selId];
     final rem = s == null ? <String>[] : (s.rem.toList()..sort());
-    final chosen = rem.where(picked.contains).toList();
+    // المعدل أقل من 2: تُعرض المقررات المنجزة أيضًا مع المتبقية
+    final done = (s != null && s.gpa < 2)
+        ? (widget.universe(s.major).where((c) => !s.rem.contains(c)).toList()..sort())
+        : <String>[];
+    final chosen = [...rem, ...done].where(picked.contains).toList();
     var hrs = 0;
     for (final c in chosen) {
       hrs += widget.courses[c]?.cr ?? 0;
@@ -4284,6 +4291,37 @@ class _PickPageState extends State<PickPage> {
                     ),
                 ]),
               ),
+              if (done.isNotEmpty) ...[
+                const SizedBox(height: 14),
+                Text(
+                    'المقررات المنجزة (${done.length}) - تظهر لأن المعدل أقل من 2، ويمكنك اختيار منها أيضًا',
+                    style: t.textTheme.titleSmall),
+                const SizedBox(height: 6),
+              Card(
+                child: Column(children: [
+                  for (final c in done)
+                    CheckboxListTile(
+                      value: picked.contains(c),
+                      onChanged: (v) => setState(() {
+                        if (v == true) {
+                          picked.add(c);
+                        } else {
+                          picked.remove(c);
+                        }
+                      }),
+                      title: Text(
+                          (widget.courses[c]?.name ?? '').isEmpty
+                              ? c
+                              : widget.courses[c]!.name,
+                          style: isExtra(c) ? const TextStyle(color: extraColor) : null),
+                      subtitle: Text('$c  •  ${widget.courses[c]?.cr ?? 0} ساعات',
+                          style: TextStyle(color: cs.outline)),
+                      controlAffinity: ListTileControlAffinity.leading,
+                      dense: true,
+                    ),
+                ]),
+              ),
+              ],
               const SizedBox(height: 12),
               Wrap(spacing: 10, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
                 if (!isConfirmed)
