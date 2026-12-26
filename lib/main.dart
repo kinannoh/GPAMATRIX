@@ -409,6 +409,86 @@ List<ProgRow> parseProgram(List<int> bytes) {
   return out;
 }
 
+// ================= المتطلبات السابقة =================
+class Prereq {
+  final String code, name, type;
+  final List<String> reqs;
+  final double? hours;
+  const Prereq(this.code, this.name, this.type, this.reqs, this.hours);
+  Map<String, dynamic> toJson() =>
+      {'code': code, 'name': name, 'type': type, 'reqs': reqs, 'hours': hours};
+  static Prereq fromJson(Map<String, dynamic> m) => Prereq(
+        m['code'] as String,
+        (m['name'] ?? '') as String,
+        (m['type'] ?? '') as String,
+        [for (final x in (m['reqs'] as List)) x as String],
+        (m['hours'] as num?)?.toDouble(),
+      );
+}
+
+// يعيد سبب عدم إمكان أخذ المقرر الآن، أو null إذا كان متاحًا.
+// المقرر السابق «منجز» إذا لم يكن ضمن متبقيات الطالب.
+// الساعات = الساعات المنجزة + الساعات المسجلة.
+String? prereqBlock(Map<String, Prereq> all, Student s, String code, Map<String, Course> courses) {
+  final p = all[code];
+  if (p == null) return null;
+  final miss = [for (final r in p.reqs) if (s.rem.contains(r)) r];
+  final total = s.pass + s.reg;
+  final parts = <String>[];
+  if (miss.isNotEmpty) {
+    parts.add('لم ينجز المتطلب السابق: ' +
+        miss.map((c) => (courses[c]?.name ?? '').isNotEmpty ? courses[c]!.name : c).join('، '));
+  }
+  if (p.hours != null && total < p.hours!) {
+    parts.add('يحتاج ${fmtHour(p.hours!)} ساعة وعند الطالب $total');
+  }
+  return parts.isEmpty ? null : parts.join(' • ');
+}
+
+List<Prereq> parsePrereqs(List<int> bytes) {
+  int hdr(List<List<String>> r) => r.indexWhere((x) =>
+      x.any((c) => c.trim() == 'رمز المقرر') && x.any((c) => c.trim() == 'نوع المتطلب'));
+  List<List<String>>? rows;
+  for (final n in xlsxSheetNames(bytes)) {
+    try {
+      final r = readXlsx(bytes, sheetName: n);
+      if (hdr(r) >= 0) {
+        rows = r;
+        break;
+      }
+    } catch (_) {}
+  }
+  if (rows == null) {
+    throw 'لم أجد جدول المتطلبات (الأعمدة: رمز المقرر، نوع المتطلب، رموز المقررات السابقة، الحد الأدنى للساعات).';
+  }
+  final hi = hdr(rows);
+  final h = rows[hi].map((e) => e.trim()).toList();
+  int? col(String k) {
+    final i = h.indexOf(k);
+    return i < 0 ? null : i;
+  }
+
+  final cCode = col('رمز المقرر'), cName = col('اسم المقرر'), cType = col('نوع المتطلب');
+  final cReq = col('رموز المقررات السابقة'), cHrs = col('الحد الأدنى للساعات');
+  String g(List<String> r, int? c) => (c == null || c >= r.length) ? '' : r[c].trim();
+  final out = <Prereq>[];
+  for (var i = hi + 1; i < rows.length; i++) {
+    final r = rows[i];
+    final code = g(r, cCode);
+    if (code.isEmpty || code.startsWith('#')) continue;
+    final reqs = g(r, cReq)
+        .split(RegExp(r'[،,;]+'))
+        .map((e) => e.replaceAll(RegExp(r'\s+'), ''))
+        .where((e) => e.isNotEmpty && e != '—' && e != '-')
+        .toList();
+    final hv = double.tryParse(g(r, cHrs));
+    final nm = g(r, cName);
+    out.add(Prereq(code, nm == '—' ? '' : nm, g(r, cType), reqs, hv));
+  }
+  if (out.isEmpty) throw 'لم أجد أي مقرر في جدول المتطلبات.';
+  return out;
+}
+
 class Course {
   String name;
   int cr;
@@ -470,6 +550,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   int catLimit = 40, grpLimit = 20;
   Program program = Program({}, 40, 20);
   bool progBusy = false;
+  Map<String, Prereq> prereqs = {};
+  String prereqName = '';
+  String? prereqError;
   String? progError;
   final TextEditingController idsC = TextEditingController();
   bool ocrBusy = false;
@@ -777,6 +860,38 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> pickPrereqs() async {
+    final res = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['xlsx'],
+      withData: true,
+    );
+    if (res == null || res.files.isEmpty) return;
+    setState(() {
+      progBusy = true;
+      prereqError = null;
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    try {
+      final f = res.files.first;
+      final bytes = f.bytes ?? await File(f.path!).readAsBytes();
+      final list = parsePrereqs(bytes);
+      store?.savePrereqs(list, f.name);
+      setState(() {
+        prereqs = {for (final x in list) x.code: x};
+        prereqName = f.name;
+        progBusy = false;
+      });
+      logOp('رفع المتطلبات السابقة', '${f.name}: ${list.length} مقرر');
+      toast('تم تحميل المتطلبات السابقة (${list.length} مقرر)');
+    } catch (e) {
+      setState(() {
+        progBusy = false;
+        prereqError = 'تعذرت قراءة المتطلبات: $e';
+      });
+    }
+  }
+
   void setLimits(int cat, int grp) {
     catLimit = cat;
     grpLimit = grp;
@@ -852,6 +967,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           grpLimit = (m['grp'] as num?)?.toInt() ?? 20;
         }
         program = Program.build(progRows, catLimit, grpLimit);
+        prereqs = {for (final x in st.loadPrereqs()) x.code: x};
+        prereqName = st.getSetting('prereq_name') ?? '';
       } catch (_) {}
       files = st.listFiles();
       final a = st.activeId();
@@ -1475,7 +1592,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 program: program,
                 assign: assignAll,
                 onAssign: assignAndSave,
-                universe: universeFor),
+                universe: universeFor,
+                prereqs: prereqs),
             ProgramPage(
                 program: program,
                 fileName: programName,
@@ -1484,7 +1602,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 onUpload: pickProgram,
                 catLimit: catLimit,
                 grpLimit: grpLimit,
-                onLimits: setLimits),
+                onLimits: setLimits,
+                prereqCount: prereqs.length,
+                prereqName: prereqName,
+                prereqError: prereqError,
+                onUploadPrereq: pickPrereqs),
             !unlocked
                 ? lockView()
                 : ArchivePage(
@@ -1629,6 +1751,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           for (final k in ['grad']) if (st.getSetting(k) != null) k: st.getSetting(k),
         },
         'log': st.recentLog(limit: 5000),
+        'prereqs': {
+          'name': prereqName,
+          'rows': [for (final x in prereqs.values) x.toJson()],
+        },
         'program': {
           'name': programName,
           'cat': catLimit,
@@ -1714,6 +1840,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         final sets = (m['settings'] as Map<String, dynamic>?) ?? {};
         if (sets['grad'] is String && st.getSetting('grad') == null) {
           st.setSetting('grad', sets['grad'] as String);
+        }
+        final pq = m['prereqs'];
+        if (pq is Map<String, dynamic> && (pq['rows'] as List).isNotEmpty) {
+          final list = [
+            for (final r in (pq['rows'] as List)) Prereq.fromJson(r as Map<String, dynamic>)
+          ];
+          prereqs = {for (final x in list) x.code: x};
+          prereqName = (pq['name'] ?? '') as String;
+          st.savePrereqs(list, prereqName);
         }
         final pg = m['program'];
         if (pg is Map<String, dynamic> && (pg['rows'] as List).isNotEmpty) {
@@ -2569,6 +2704,8 @@ class Store {
     db.execute('''CREATE TABLE IF NOT EXISTS schedule(
       id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, name TEXT, cat INTEGER,
       grp INTEGER, cap INTEGER, day TEXT, t_from REAL, t_to REAL, hall TEXT, teacher TEXT)''');
+    db.execute('''CREATE TABLE IF NOT EXISTS prereq(
+      code TEXT PRIMARY KEY, name TEXT, type TEXT, reqs TEXT, hours REAL)''');
     db.execute('''CREATE TABLE IF NOT EXISTS assign(
       file_id INTEGER NOT NULL, student_id TEXT NOT NULL, code TEXT NOT NULL,
       kind TEXT NOT NULL, num INTEGER NOT NULL,
@@ -2640,6 +2777,37 @@ class Store {
       rethrow;
     }
     setSetting('program_name', name);
+  }
+
+  void savePrereqs(List<Prereq> list, String name) {
+    db.execute('BEGIN');
+    try {
+      db.execute('DELETE FROM prereq');
+      final p = db.prepare(
+          'INSERT OR REPLACE INTO prereq(code, name, type, reqs, hours) VALUES (?,?,?,?,?)');
+      for (final x in list) {
+        p.execute([x.code, x.name, x.type, x.reqs.join(','), x.hours]);
+      }
+      p.dispose();
+      db.execute('COMMIT');
+    } catch (e) {
+      db.execute('ROLLBACK');
+      rethrow;
+    }
+    setSetting('prereq_name', name);
+  }
+
+  List<Prereq> loadPrereqs() {
+    return [
+      for (final r in db.select('SELECT * FROM prereq'))
+        Prereq(
+          r['code'] as String,
+          (r['name'] ?? '') as String,
+          (r['type'] ?? '') as String,
+          ((r['reqs'] ?? '') as String).split(',').where((e) => e.isNotEmpty).toList(),
+          (r['hours'] as num?)?.toDouble(),
+        )
+    ];
   }
 
   List<ProgRow> loadProgram() {
@@ -3923,6 +4091,7 @@ class PickPage extends StatefulWidget {
   final Map<String, Map<String, List<Pick>>> assign;
   final void Function(String sid) onAssign;
   final List<String> Function(String major) universe;
+  final Map<String, Prereq> prereqs;
   const PickPage({
     super.key,
     required this.students,
@@ -3935,6 +4104,7 @@ class PickPage extends StatefulWidget {
     required this.assign,
     required this.onAssign,
     required this.universe,
+    required this.prereqs,
   });
   @override
   State<PickPage> createState() => _PickPageState();
@@ -4215,7 +4385,16 @@ class _PickPageState extends State<PickPage> {
     final t = Theme.of(context);
     final cs = t.colorScheme;
     final s = selId == null ? null : widget.students[selId];
-    final rem = s == null ? <String>[] : (s.rem.toList()..sort());
+    final remAll = s == null ? <String>[] : (s.rem.toList()..sort());
+    // المقررات التي لم يستوفِ الطالب متطلباتها السابقة لا تُعرض للاختيار
+    final blocked = <String, String>{};
+    if (s != null) {
+      for (final c in remAll) {
+        final why = prereqBlock(widget.prereqs, s, c, widget.courses);
+        if (why != null) blocked[c] = why;
+      }
+    }
+    final rem = remAll.where((c) => !blocked.containsKey(c)).toList();
     // المعدل أقل من 2: تُعرض المقررات المنجزة أيضًا مع المتبقية
     final done = (s != null && s.gpa < 2)
         ? (widget.universe(s.major).where((c) => !s.rem.contains(c)).toList()..sort())
@@ -4321,6 +4500,27 @@ class _PickPageState extends State<PickPage> {
                     ),
                 ]),
               ),
+              ],
+              if (blocked.isNotEmpty) ...[
+                const SizedBox(height: 14),
+                Card(
+                  child: ExpansionTile(
+                    leading: Icon(Icons.lock_outline, color: cs.error),
+                    title: Text('مقررات متبقية غير متاحة حاليًا (${blocked.length})'),
+                    subtitle: const Text('لم تُستوفَ متطلباتها السابقة'),
+                    children: [
+                      for (final e in blocked.entries)
+                        ListTile(
+                          dense: true,
+                          title: Text((widget.courses[e.key]?.name ?? '').isEmpty
+                              ? e.key
+                              : widget.courses[e.key]!.name),
+                          subtitle: Text('${e.key}\n${e.value}',
+                              style: TextStyle(color: cs.error)),
+                        ),
+                    ],
+                  ),
+                ),
               ],
               const SizedBox(height: 12),
               Wrap(spacing: 10, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
@@ -4439,6 +4639,10 @@ class ProgramPage extends StatefulWidget {
   final VoidCallback onUpload;
   final int catLimit, grpLimit;
   final void Function(int cat, int grp) onLimits;
+  final int prereqCount;
+  final String prereqName;
+  final String? prereqError;
+  final VoidCallback onUploadPrereq;
   const ProgramPage({
     super.key,
     required this.program,
@@ -4449,6 +4653,10 @@ class ProgramPage extends StatefulWidget {
     required this.catLimit,
     required this.grpLimit,
     required this.onLimits,
+    required this.prereqCount,
+    required this.prereqName,
+    required this.prereqError,
+    required this.onUploadPrereq,
   });
   @override
   State<ProgramPage> createState() => _ProgramPageState();
@@ -4547,6 +4755,35 @@ class _ProgramPageState extends State<ProgramPage> {
                     child: const Text('حفظ الحدود'),
                   ),
                 ]),
+              ]),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(18),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                Text('المقررات ومتطلباتها السابقة', style: t.textTheme.titleMedium),
+                const SizedBox(height: 6),
+                Text(
+                    'ارفع ملف الإكسل الذي فيه (رمز المقرر، نوع المتطلب، رموز المقررات السابقة، الحد الأدنى للساعات). '
+                    'في صفحة تجهيز الجدول تظهر للطالب فقط المقررات التي أتمّ متطلباتها السابقة وبلغ الحد الأدنى من الساعات (المنجزة + المسجلة).',
+                    style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
+                const SizedBox(height: 12),
+                Wrap(spacing: 12, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+                  FilledButton.icon(
+                    onPressed: widget.busy ? null : widget.onUploadPrereq,
+                    icon: const Icon(Icons.account_tree_outlined),
+                    label: Text(widget.prereqCount == 0 ? 'رفع المتطلبات السابقة' : 'استبدال المتطلبات السابقة'),
+                  ),
+                  if (widget.prereqCount > 0)
+                    Text('${widget.prereqName}  •  ${widget.prereqCount} مقرر'),
+                ]),
+                if (widget.prereqError != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: Text(widget.prereqError!, style: TextStyle(color: cs.error)),
+                  ),
               ]),
             ),
           ),
