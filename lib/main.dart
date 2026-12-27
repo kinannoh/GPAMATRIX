@@ -38,9 +38,27 @@ const List<ExtraCourse> itExtraCourses = [
   ExtraCourse('ENIT5527', 'التعلم التلقائي', 3),
   ExtraCourse('ENRQ0203', 'إنكليزي مختصتين', 2),
   ExtraCourse('ENRQ0201', 'مهارات تواصل', 2),
-  ExtraCourse('PSYU1001', 'علم النفس', 2),
-  ExtraCourse('SHIU1001', 'سوريا الطبيعية', 2),
 ];
+
+// مقررات عامة تُضاف كمتبقية لكل الطلاب مهما كان اختصاصهم (تظهر بالأزرق)
+// الاسم والساعات من الملف إن وُجدت فيه، وإلا فهذه القيم
+const List<ExtraCourse> universalCourses = [
+  ExtraCourse('ENGU10PI', 'اللغة الانكليزية 1', 2),
+  ExtraCourse('ENGU10IL', 'اللغة الانكليزية 2', 2),
+  ExtraCourse('ARBU1001', 'ARBU1001', 2),
+  ExtraCourse('RESU3001', 'مبادئ البحث العلمي', 2),
+  ExtraCourse('PSYU1001', 'علم النفس', 2),
+  ExtraCourse('CONU1001', 'CONU1001', 2),
+  ExtraCourse('ECOU1002', 'ECOU1002', 2),
+  ExtraCourse('MNGB1001', 'MNGB1001', 2),
+  ExtraCourse('SHIU1001', 'سوريا الطبيعية', 2),
+  ExtraCourse('STAU1011', 'أنشطة طلابية 1', 2),
+  ExtraCourse('STAU1012', 'أنشطة طلابية 2', 2),
+];
+final Set<String> universalCodes = {for (final e in universalCourses) e.code};
+const Color universalColor = Color(0xFF1E88E5);
+Color? courseColor(String c) =>
+    universalCodes.contains(c) ? universalColor : (itExtraCodes.contains(c) ? extraColor : null);
 
 final Set<String> itExtraCodes = {for (final e in itExtraCourses) e.code};
 const Color extraColor = Color(0xFFE67E22);
@@ -52,10 +70,18 @@ bool isItMajor(String m) => RegExp(r'\bIT\b').hasMatch(m);
 // prev: آخر قيم وضعها الموظف لهذه المقررات (طالب -> مقرر -> متبقٍ؟) فتُحفظ كما هي.
 void addItExtras(Map<String, Student> st, Map<String, Course> cr,
     [Map<String, Map<String, bool>>? prev]) {
-  for (final e in itExtraCourses) {
+  for (final e in [...itExtraCourses, ...universalCourses]) {
     cr.putIfAbsent(e.code, () => Course(e.name, e.cr));
   }
   for (final x in st.values) {
+    for (final e in universalCourses) {
+      final was = prev?[x.id]?[e.code];
+      if (was == false) {
+        x.rem.remove(e.code);
+      } else {
+        x.rem.add(e.code);
+      }
+    }
     if (!isItMajor(x.major)) continue;
     for (final e in itExtraCourses) {
       final was = prev?[x.id]?[e.code];
@@ -67,6 +93,7 @@ void addItExtras(Map<String, Student> st, Map<String, Course> cr,
     }
   }
 }
+
 
 const statusAr = <String, String>{
   'Admission Operation': 'مستمر',
@@ -237,7 +264,8 @@ class AssignResult {
 
 // يوزّع مقررات طالب على فئات وزمر دون تعارض زمني وبدون تجاوز السعة
 // counts: عدد المسجلين حاليًا في كل فئة/زمرة (دون هذا الطالب)
-AssignResult assignStudent(Program prog, List<String> codes, Map<String, int> counts) {
+AssignResult assignStudent(Program prog, List<String> codes, Map<String, int> counts,
+    {int rot = 0}) {
   final warnings = <String>[];
   final vars = <List<Section>>[];
   for (final code in codes) {
@@ -275,7 +303,9 @@ AssignResult assignStudent(Program prog, List<String> codes, Map<String, int> co
     if (k == idx.length) return true;
     if (++nodes > 200000) return false;
     final v = idx[k];
-    for (final x in vars[v]) {
+    final opts = vars[v];
+    for (var j = 0; j < opts.length; j++) {
+      final x = opts[(j + rot) % opts.length];
       if (!isFree(x) || !noClash(x)) continue;
       chosen[v] = x;
       if (dfs(k + 1)) return true;
@@ -291,7 +321,8 @@ AssignResult assignStudent(Program prog, List<String> codes, Map<String, int> co
     for (final v in idx) {
       Section? pick;
       var anyFree = false;
-      for (final x in vars[v]) {
+      for (var j = 0; j < vars[v].length; j++) {
+        final x = vars[v][(j + rot) % vars[v].length];
         if (!isFree(x)) continue;
         anyFree = true;
         if (noClash(x)) {
@@ -544,7 +575,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   bool matrixReady = false;
   Set<String>? matrixIds;
   final Map<String, List<String>> confirmedAll = {};
-  final Map<String, Map<String, List<Pick>>> assignAll = {};
+  // ثلاث خطط توزيع كاملة (الخيار الأول/الثاني/الثالث)
+  final List<Map<String, Map<String, List<Pick>>>> plans = [{}, {}, {}];
+  Map<String, Map<String, List<Pick>>> get assignAll => plans[0];
   List<ProgRow> progRows = [];
   String programName = '';
   int catLimit = 40, grpLimit = 20;
@@ -690,7 +723,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       Map<String, String> cust, String name,
       {Set<String>? sel,
       Map<String, List<String>>? conf,
-      Map<String, Map<String, List<Pick>>>? assign}) {
+      List<Map<String, Map<String, List<Pick>>>>? assign}) {
     final selOk = sel == null ? <String>{} : sel.where(st.containsKey).toSet();
     final cnt = <String, int>{};
     for (final s in st.values) {
@@ -720,9 +753,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       confirmedAll
         ..clear()
         ..addAll(conf ?? const <String, List<String>>{});
-      assignAll
-        ..clear()
-        ..addAll(assign ?? const <String, Map<String, List<Pick>>>{});
+      for (var o = 0; o < 3; o++) {
+        plans[o]
+          ..clear()
+          ..addAll(assign != null && assign.length > o
+              ? assign[o]
+              : const <String, Map<String, List<Pick>>>{});
+      }
       ocrMsg = null;
       idsC.text = selOk.join('\n');
     });
@@ -761,30 +798,36 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   // ---------- توزيع الأوقات ----------
   List<String> computeAssign(String sid) {
-    assignAll.remove(sid);
+    for (final pl in plans) {
+      pl.remove(sid);
+    }
     final codes = confirmedAll[sid];
     if (codes == null || codes.isEmpty || program.isEmpty || !students.containsKey(sid)) {
       return [];
     }
-    final counts = <String, int>{};
-    for (final e in assignAll.values) {
-      for (final c in e.entries) {
-        for (final k in c.value) {
-          final key = '${c.key}|${k.kind}|${k.num}';
-          counts[key] = (counts[key] ?? 0) + 1;
+    var warnings = <String>[];
+    for (var o = 0; o < 3; o++) {
+      final counts = <String, int>{};
+      for (final e in plans[o].values) {
+        for (final c in e.entries) {
+          for (final k in c.value) {
+            final key = '${c.key}|${k.kind}|${k.num}';
+            counts[key] = (counts[key] ?? 0) + 1;
+          }
         }
       }
+      final r = assignStudent(program, codes, counts, rot: o);
+      if (r.picks.isNotEmpty) plans[o][sid] = r.picks;
+      if (o == 0) warnings = r.warnings;
     }
-    final r = assignStudent(program, codes, counts);
-    if (r.picks.isNotEmpty) assignAll[sid] = r.picks;
-    return r.warnings;
+    return warnings;
   }
 
   void assignAndSave(String sid, {bool announce = true}) {
     final w = computeAssign(sid);
     try {
       if (store != null && activeId != null) {
-        store!.saveAssignStudent(activeId!, sid, assignAll[sid]);
+        store!.saveAssignStudent(activeId!, sid, plans);
       }
     } catch (e) {
       toast('تعذر حفظ توزيع الأوقات: $e');
@@ -798,12 +841,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   void rebuildAssignments() {
-    assignAll.clear();
+    for (final pl in plans) {
+      pl.clear();
+    }
     for (final sid in confirmedAll.keys.toList()) {
       computeAssign(sid);
     }
     try {
-      if (store != null && activeId != null) store!.saveAssignAll(activeId!, assignAll);
+      if (store != null && activeId != null) store!.saveAssignAll(activeId!, plans);
     } catch (_) {}
     setState(() {});
   }
@@ -812,13 +857,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     if (program.isEmpty) return;
     var changed = false;
     for (final sid in confirmedAll.keys.toList()) {
-      if (assignAll[sid] == null) {
+      if (plans[0][sid] == null) {
         computeAssign(sid);
-        if (assignAll[sid] != null) {
+        if (plans[0][sid] != null) {
           changed = true;
           try {
             if (store != null && activeId != null) {
-              store!.saveAssignStudent(activeId!, sid, assignAll[sid]);
+              store!.saveAssignStudent(activeId!, sid, plans);
             }
           } catch (_) {}
         }
@@ -1014,7 +1059,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     };
     final id = store!.insertFile(name);
     addItExtras(st, cr, store!.loadExtraState());
-    store!.setSetting('extras_$id', '1');
+    store!.setSetting('extras2_$id', '1');
     store!.saveData(id, st, cr, {});
     store!.setActive(id);
     if (prevSel != null && prevSel.isNotEmpty) {
@@ -1040,9 +1085,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     if (s == null) return;
     if (saveT != null) flush();
     final d = s.loadData(id);
-    if (s.getSetting('extras_$id') == null) {
+    if (s.getSetting('extras2_$id') == null) {
       addItExtras(d.students, d.courses, s.loadExtraState());
-      s.setSetting('extras_$id', '1');
+      s.setSetting('extras2_$id', '1');
       s.saveData(id, d.students, d.courses, d.custom);
     }
     s.setActive(id);
@@ -1075,7 +1120,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         courses.clear();
         custom.clear();
         confirmedAll.clear();
-        assignAll.clear();
+        for (final pl in plans) {
+          pl.clear();
+        }
         matrixIds = null;
         matrixReady = false;
         loaded = false;
@@ -1590,7 +1637,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 onChanged: saveConf,
                 onLog: logOp,
                 program: program,
-                assign: assignAll,
+                plans: plans,
                 onAssign: assignAndSave,
                 universe: universeFor,
                 prereqs: prereqs),
@@ -1724,7 +1771,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     };
     final name = (m['name'] ?? fallbackName) as String;
     final id = st.insertFile(name);
-    st.setSetting('extras_$id', '1');
+    st.setSetting('extras2_$id', '1');
     st.saveData(id, stu, cr, cust);
     if (sel.isNotEmpty) st.saveSelection(id, sel);
     st.saveConfirmed(id, conf);
@@ -2476,8 +2523,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                               fontSize: 11,
-                              color: isExtra(c) ? extraColor : null,
-                              fontWeight: isExtra(c) ? FontWeight.w600 : null)),
+                              color: courseColor(c),
+                              fontWeight: courseColor(c) != null ? FontWeight.w600 : null)),
                     ),
                   ),
                 ),
@@ -2706,6 +2753,10 @@ class Store {
       grp INTEGER, cap INTEGER, day TEXT, t_from REAL, t_to REAL, hall TEXT, teacher TEXT)''');
     db.execute('''CREATE TABLE IF NOT EXISTS prereq(
       code TEXT PRIMARY KEY, name TEXT, type TEXT, reqs TEXT, hours REAL)''');
+    db.execute('''CREATE TABLE IF NOT EXISTS assign2(
+      file_id INTEGER NOT NULL, student_id TEXT NOT NULL, opt INTEGER NOT NULL,
+      code TEXT NOT NULL, kind TEXT NOT NULL, num INTEGER NOT NULL,
+      PRIMARY KEY(file_id, student_id, opt, code, kind))''');
     db.execute('''CREATE TABLE IF NOT EXISTS assign(
       file_id INTEGER NOT NULL, student_id TEXT NOT NULL, code TEXT NOT NULL,
       kind TEXT NOT NULL, num INTEGER NOT NULL,
@@ -2828,29 +2879,35 @@ class Store {
     ];
   }
 
-  void saveAssignStudent(int fileId, String sid, Map<String, List<Pick>>? a) {
-    db.execute('DELETE FROM assign WHERE file_id = ? AND student_id = ?', [fileId, sid]);
-    if (a == null) return;
+  void saveAssignStudent(
+      int fileId, String sid, List<Map<String, Map<String, List<Pick>>>> plans) {
+    db.execute('DELETE FROM assign2 WHERE file_id = ? AND student_id = ?', [fileId, sid]);
     final p = db.prepare(
-        'INSERT OR REPLACE INTO assign(file_id, student_id, code, kind, num) VALUES (?,?,?,?,?)');
-    for (final e in a.entries) {
-      for (final k in e.value) {
-        p.execute([fileId, sid, e.key, k.kind, k.num]);
+        'INSERT OR REPLACE INTO assign2(file_id, student_id, opt, code, kind, num) VALUES (?,?,?,?,?,?)');
+    for (var o = 0; o < plans.length; o++) {
+      final a = plans[o][sid];
+      if (a == null) continue;
+      for (final e in a.entries) {
+        for (final k in e.value) {
+          p.execute([fileId, sid, o, e.key, k.kind, k.num]);
+        }
       }
     }
     p.dispose();
   }
 
-  void saveAssignAll(int fileId, Map<String, Map<String, List<Pick>>> all) {
+  void saveAssignAll(int fileId, List<Map<String, Map<String, List<Pick>>>> plans) {
     db.execute('BEGIN');
     try {
-      db.execute('DELETE FROM assign WHERE file_id = ?', [fileId]);
+      db.execute('DELETE FROM assign2 WHERE file_id = ?', [fileId]);
       final p = db.prepare(
-          'INSERT OR REPLACE INTO assign(file_id, student_id, code, kind, num) VALUES (?,?,?,?,?)');
-      for (final s in all.entries) {
-        for (final e in s.value.entries) {
-          for (final k in e.value) {
-            p.execute([fileId, s.key, e.key, k.kind, k.num]);
+          'INSERT OR REPLACE INTO assign2(file_id, student_id, opt, code, kind, num) VALUES (?,?,?,?,?,?)');
+      for (var o = 0; o < plans.length; o++) {
+        for (final s in plans[o].entries) {
+          for (final e in s.value.entries) {
+            for (final k in e.value) {
+              p.execute([fileId, s.key, o, e.key, k.kind, k.num]);
+            }
           }
         }
       }
@@ -2862,11 +2919,13 @@ class Store {
     }
   }
 
-  Map<String, Map<String, List<Pick>>> loadAssign(int fileId) {
-    final out = <String, Map<String, List<Pick>>>{};
+  List<Map<String, Map<String, List<Pick>>>> loadAssign(int fileId) {
+    final out = List<Map<String, Map<String, List<Pick>>>>.generate(3, (_) => {});
     for (final r in db.select(
-        'SELECT student_id, code, kind, num FROM assign WHERE file_id = ?', [fileId])) {
-      ((out[r['student_id'] as String] ??= {})[r['code'] as String] ??= <Pick>[])
+        'SELECT student_id, opt, code, kind, num FROM assign2 WHERE file_id = ?', [fileId])) {
+      final o = r['opt'] as int;
+      if (o < 0 || o > 2) continue;
+      ((out[o][r['student_id'] as String] ??= {})[r['code'] as String] ??= <Pick>[])
           .add(Pick(r['kind'] as String, r['num'] as int));
     }
     return out;
@@ -2945,7 +3004,7 @@ class Store {
   }
 
   void deleteFile(int id) {
-    for (final t in ['remaining', 'students', 'courses', 'selection', 'confirmed', 'assign']) {
+    for (final t in ['remaining', 'students', 'courses', 'selection', 'confirmed', 'assign', 'assign2']) {
       db.execute('DELETE FROM $t WHERE file_id = ?', [id]);
     }
     db.execute('DELETE FROM files WHERE id = ?', [id]);
@@ -2967,6 +3026,9 @@ class Store {
       final pe = db.prepare(
           'INSERT OR REPLACE INTO extra_state(student_id, code, rem) VALUES (?,?,?)');
       for (final s in st.values) {
+        for (final e in universalCourses) {
+          pe.execute([s.id, e.code, s.rem.contains(e.code) ? 1 : 0]);
+        }
         if (isItMajor(s.major)) {
           for (final e in itExtraCourses) {
             pe.execute([s.id, e.code, s.rem.contains(e.code) ? 1 : 0]);
@@ -3991,7 +4053,7 @@ class _GpaPageState extends State<GpaPage> {
           Checkbox(value: on, onChanged: (v) => setPicked(c, v == true)),
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(nameOf(c), style: isExtra(c) ? const TextStyle(color: extraColor) : null),
+              Text(nameOf(c), style: courseColor(c) == null ? null : TextStyle(color: courseColor(c))),
               Text('$c  •  ${k?.cr ?? 0} ساعات',
                   style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
             ]),
@@ -4088,7 +4150,7 @@ class PickPage extends StatefulWidget {
   final VoidCallback onChanged;
   final void Function(String action, String details) onLog;
   final Program program;
-  final Map<String, Map<String, List<Pick>>> assign;
+  final List<Map<String, Map<String, List<Pick>>>> plans;
   final void Function(String sid) onAssign;
   final List<String> Function(String major) universe;
   final Map<String, Prereq> prereqs;
@@ -4101,7 +4163,7 @@ class PickPage extends StatefulWidget {
     required this.onChanged,
     required this.onLog,
     required this.program,
-    required this.assign,
+    required this.plans,
     required this.onAssign,
     required this.universe,
     required this.prereqs,
@@ -4132,8 +4194,24 @@ class _PickPageState extends State<PickPage> {
   static const double pageAvail = 960;
   static const double headRows = 46 + 38 + 18;
 
+  int optIdx = 0; // الخيار المختار للعرض والتصدير (0 = الأول)
+
+  Widget optionChips(ThemeData t) => Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text('الخيار:', style: t.textTheme.titleSmall),
+            for (var k = 0; k < 3; k++)
+              ChoiceChip(
+                label: Text(const ['الأول', 'الثاني', 'الثالث'][k]),
+                selected: optIdx == k,
+                onSelected: (_) => setState(() => optIdx = k),
+              ),
+          ]);
+
   List<SchedRow> rowsOf(String sid, String c) => scheduleRows(
-      widget.program, widget.assign[sid]?[c], c, widget.courses[c]?.name ?? '');
+      widget.program, widget.plans[optIdx][sid]?[c], c, widget.courses[c]?.name ?? '');
 
   double rowEst(String sid, String c) {
     final n = widget.courses[c]?.name ?? '';
@@ -4300,7 +4378,7 @@ class _PickPageState extends State<PickPage> {
       if (path == null) return;
       final out = path.toLowerCase().endsWith('.pdf') ? path : '$path.pdf';
       await File(out).writeAsBytes(bytes);
-      widget.onLog('تصدير PDF', '${items.length} طالب → $out');
+      widget.onLog('تصدير PDF', '${items.length} طالب (الخيار ${optIdx + 1}) → $out');
       if (mounted) toast('تم حفظ الملف: $out');
     } catch (e) {
       if (mounted) toast('تعذر إنشاء ملف PDF: $e');
@@ -4321,7 +4399,7 @@ class _PickPageState extends State<PickPage> {
     }
     final tiles = <Widget>[];
     for (final c in codes) {
-      final problem = scheduleProblem(widget.program, widget.assign[s.id]?[c], c);
+      final problem = scheduleProblem(widget.program, widget.plans[optIdx][s.id]?[c], c);
       final rows = rowsOf(s.id, c);
       final nm = (widget.courses[c]?.name ?? '').isEmpty ? c : widget.courses[c]!.name;
       tiles.add(ListTile(
@@ -4349,6 +4427,10 @@ class _PickPageState extends State<PickPage> {
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
               child: Text('الفئات والأوقات الموزَّعة', style: t.textTheme.titleSmall),
             ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+              child: optionChips(t),
+            ),
             ...tiles,
           ]),
         ),
@@ -4370,7 +4452,7 @@ class _PickPageState extends State<PickPage> {
       if (path == null) return;
       final out = path.toLowerCase().endsWith('.docx') ? path : '$path.docx';
       await File(out).writeAsBytes(bytes);
-      widget.onLog('تصدير Word', '${items.length} طالب → $out');
+      widget.onLog('تصدير Word', '${items.length} طالب (الخيار ${optIdx + 1}) → $out');
       if (mounted) toast('تم حفظ الملف: $out');
     } catch (e) {
       if (mounted) toast('تعذر إنشاء ملف Word: $e');
@@ -4404,6 +4486,8 @@ class _PickPageState extends State<PickPage> {
     for (final c in chosen) {
       hrs += widget.courses[c]?.cr ?? 0;
     }
+    // الحد الأقصى للساعات: معدل أقل من 3 ← 18 ساعة، 3 فأكثر ← 21 ساعة
+    final limitH = (s != null && s.gpa >= 3) ? 21 : 18;
     final conf = s == null ? null : widget.confirmed[s.id];
     final isConfirmed = conf != null &&
         conf.length == chosen.length &&
@@ -4433,15 +4517,38 @@ class _PickPageState extends State<PickPage> {
               Row(children: [
                 Expanded(
                   child: Text(
-                      'المقررات المتبقية (${rem.length}) - المختار: ${chosen.length} مقرر، $hrs ساعة',
-                      style: t.textTheme.titleSmall),
+                      'المقررات المتاحة (${rem.length}) - المختار: ${chosen.length} مقرر، $hrs من $limitH ساعة',
+                      style: t.textTheme.titleSmall
+                          ?.copyWith(color: hrs > limitH ? cs.error : null)),
                 ),
                 TextButton(
-                    onPressed: () => setState(() => picked.addAll(rem)),
+                    onPressed: () => setState(() {
+                          var h = hrs;
+                          var skipped = 0;
+                          for (final c in rem) {
+                            if (picked.contains(c)) continue;
+                            final a = widget.courses[c]?.cr ?? 0;
+                            if (h + a > limitH) {
+                              skipped++;
+                              continue;
+                            }
+                            picked.add(c);
+                            h += a;
+                          }
+                          if (skipped > 0) {
+                            toast('لم يُحدَّد $skipped مقرر لأن الحد الأقصى $limitH ساعة');
+                          }
+                        }),
                     child: const Text('تحديد الكل')),
                 TextButton(
                     onPressed: () => setState(picked.clear), child: const Text('إلغاء التحديد')),
               ]),
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Text(
+                    'الحد الأقصى للساعات $limitH (${s.gpa >= 3 ? 'المعدل 3 فأعلى' : 'المعدل أقل من 3'})',
+                    style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
+              ),
               if (rem.isEmpty)
                 const Padding(
                     padding: EdgeInsets.all(12),
@@ -4453,6 +4560,11 @@ class _PickPageState extends State<PickPage> {
                       value: picked.contains(c),
                       onChanged: (v) => setState(() {
                         if (v == true) {
+                          final a = widget.courses[c]?.cr ?? 0;
+                          if (hrs + a > limitH) {
+                            toast('لا يمكن تجاوز $limitH ساعة (المختار الآن $hrs ساعة)');
+                            return;
+                          }
                           picked.add(c);
                         } else {
                           picked.remove(c);
@@ -4462,7 +4574,7 @@ class _PickPageState extends State<PickPage> {
                           (widget.courses[c]?.name ?? '').isEmpty
                               ? c
                               : widget.courses[c]!.name,
-                          style: isExtra(c) ? const TextStyle(color: extraColor) : null),
+                          style: courseColor(c) == null ? null : TextStyle(color: courseColor(c))),
                       subtitle: Text('$c  •  ${widget.courses[c]?.cr ?? 0} ساعات',
                           style: TextStyle(color: cs.outline)),
                       controlAffinity: ListTileControlAffinity.leading,
@@ -4483,6 +4595,11 @@ class _PickPageState extends State<PickPage> {
                       value: picked.contains(c),
                       onChanged: (v) => setState(() {
                         if (v == true) {
+                          final a = widget.courses[c]?.cr ?? 0;
+                          if (hrs + a > limitH) {
+                            toast('لا يمكن تجاوز $limitH ساعة (المختار الآن $hrs ساعة)');
+                            return;
+                          }
                           picked.add(c);
                         } else {
                           picked.remove(c);
@@ -4492,7 +4609,7 @@ class _PickPageState extends State<PickPage> {
                           (widget.courses[c]?.name ?? '').isEmpty
                               ? c
                               : widget.courses[c]!.name,
-                          style: isExtra(c) ? const TextStyle(color: extraColor) : null),
+                          style: courseColor(c) == null ? null : TextStyle(color: courseColor(c))),
                       subtitle: Text('$c  •  ${widget.courses[c]?.cr ?? 0} ساعات',
                           style: TextStyle(color: cs.outline)),
                       controlAffinity: ListTileControlAffinity.leading,
@@ -4526,7 +4643,7 @@ class _PickPageState extends State<PickPage> {
               Wrap(spacing: 10, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
                 if (!isConfirmed)
                   FilledButton.icon(
-                    onPressed: chosen.isEmpty
+                    onPressed: (chosen.isEmpty || hrs > limitH)
                         ? null
                         : () {
                             setState(() => widget.confirmed[s.id] = List<String>.of(chosen));
@@ -4555,14 +4672,14 @@ class _PickPageState extends State<PickPage> {
                 FilledButton.tonalIcon(
                   onPressed: (!isConfirmed || busy)
                       ? null
-                      : () => exportPdf(itemsFor([s.id]), 'courses-${s.id}.pdf'),
+                      : () => exportPdf(itemsFor([s.id]), 'courses-${s.id}-opt${optIdx + 1}.pdf'),
                   icon: busy ? spinner() : const Icon(Icons.picture_as_pdf),
                   label: const Text('تصدير PDF لهذا الطالب'),
                 ),
                 FilledButton.tonalIcon(
                   onPressed: (!isConfirmed || busy)
                       ? null
-                      : () => exportDocx(itemsFor([s.id]), 'courses-${s.id}.docx'),
+                      : () => exportDocx(itemsFor([s.id]), 'courses-${s.id}-opt${optIdx + 1}.docx'),
                   icon: busy ? spinner() : const Icon(Icons.description),
                   label: const Text('تصدير Word لهذا الطالب'),
                 ),
@@ -4602,18 +4719,24 @@ class _PickPageState extends State<PickPage> {
                         ),
                       ),
                     const SizedBox(height: 8),
+                    optionChips(t),
+                    const SizedBox(height: 4),
+                    Text(
+                        'الخيار المحدد هو الذي يُصدَّر في ملفات PDF وWord (لهذا الطالب أو لكل المؤكدين).',
+                        style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
+                    const SizedBox(height: 8),
                     Wrap(spacing: 10, runSpacing: 8, children: [
                       FilledButton.icon(
                         onPressed: busy
                             ? null
-                            : () => exportPdf(itemsFor(confIds), 'courses-all.pdf'),
+                            : () => exportPdf(itemsFor(confIds), 'courses-all-opt${optIdx + 1}.pdf'),
                         icon: busy ? spinner() : const Icon(Icons.picture_as_pdf),
                         label: Text('تصدير PDF لكل الطلاب المؤكدين (${confIds.length})'),
                       ),
                       FilledButton.icon(
                         onPressed: busy
                             ? null
-                            : () => exportDocx(itemsFor(confIds), 'courses-all.docx'),
+                            : () => exportDocx(itemsFor(confIds), 'courses-all-opt${optIdx + 1}.docx'),
                         icon: busy ? spinner() : const Icon(Icons.description),
                         label: Text('تصدير Word لكل الطلاب المؤكدين (${confIds.length})'),
                       ),
