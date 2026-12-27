@@ -840,6 +840,21 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     if (announce && w.isNotEmpty) toast(w.join(' • '));
   }
 
+  void assignMany(List<String> ids) {
+    var warn = 0;
+    for (final sid in ids) {
+      warn += computeAssign(sid).length;
+      try {
+        if (store != null && activeId != null) store!.saveAssignStudent(activeId!, sid, plans);
+      } catch (_) {}
+    }
+    setState(() {});
+    if (!program.isEmpty) {
+      logOp('توزيع أوقات جماعي', '${ids.length} طالب${warn == 0 ? '' : ' | تنبيهات: $warn'}');
+      if (warn > 0) toast('تم التوزيع مع $warn تنبيه (تعارض أو اكتمال) — راجع كل طالب');
+    }
+  }
+
   void rebuildAssignments() {
     for (final pl in plans) {
       pl.clear();
@@ -1639,6 +1654,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                 program: program,
                 plans: plans,
                 onAssign: assignAndSave,
+                onAssignMany: assignMany,
                 universe: universeFor,
                 prereqs: prereqs),
             ProgramPage(
@@ -4152,6 +4168,7 @@ class PickPage extends StatefulWidget {
   final Program program;
   final List<Map<String, Map<String, List<Pick>>>> plans;
   final void Function(String sid) onAssign;
+  final void Function(List<String> ids) onAssignMany;
   final List<String> Function(String major) universe;
   final Map<String, Prereq> prereqs;
   const PickPage({
@@ -4165,6 +4182,7 @@ class PickPage extends StatefulWidget {
     required this.program,
     required this.plans,
     required this.onAssign,
+    required this.onAssignMany,
     required this.universe,
     required this.prereqs,
   });
@@ -4193,6 +4211,28 @@ class _PickPageState extends State<PickPage> {
   // تخطيط الصفحات: لكل طالب جدول مستقل، ويُقسَّم عند امتلاء الصفحة
   static const double pageAvail = 960;
   static const double headRows = 46 + 38 + 18;
+
+  Future<void> batchConfirm() async {
+    final res = await showDialog<Map<String, List<String>>>(
+      context: context,
+      builder: (_) => BatchConfirmDialog(
+        students: widget.students.values.toList(),
+        courses: widget.courses,
+        prereqs: widget.prereqs,
+        confirmed: widget.confirmed,
+      ),
+    );
+    if (res == null || res.isEmpty) return;
+    setState(() {
+      res.forEach((id, codes) => widget.confirmed[id] = List<String>.of(codes));
+    });
+    widget.onChanged();
+    widget.onAssignMany(res.keys.toList());
+    final all = <String>{for (final v in res.values) ...v};
+    widget.onLog('تأكيد جماعي',
+        '${res.length} طالب | ${all.map((c) => (widget.courses[c]?.name ?? '').isEmpty ? c : widget.courses[c]!.name).join('، ')}');
+    toast('تم تأكيد جداول ${res.length} طالب');
+  }
 
   int optIdx = 0; // الخيار المختار للعرض والتصدير (0 = الأول)
 
@@ -4504,6 +4544,15 @@ class _PickPageState extends State<PickPage> {
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: FilledButton.tonalIcon(
+                onPressed: batchConfirm,
+                icon: const Icon(Icons.groups_outlined),
+                label: const Text('تأكيد جماعي لمجموعة طلاب'),
+              ),
+            ),
+            const SizedBox(height: 10),
             StudentSearch(
                 students: widget.students,
                 selectedId: selId,
@@ -4748,6 +4797,279 @@ class _PickPageState extends State<PickPage> {
           ],
         ),
       ),
+    );
+  }
+}
+
+// ================= التأكيد الجماعي =================
+
+class _BatchPlan {
+  final Student s;
+  final List<String> take;
+  final List<String> notes;
+  final int hours;
+  _BatchPlan(this.s, this.take, this.notes, this.hours);
+}
+
+class BatchConfirmDialog extends StatefulWidget {
+  final List<Student> students;
+  final Map<String, Course> courses;
+  final Map<String, Prereq> prereqs;
+  final Map<String, List<String>> confirmed;
+  const BatchConfirmDialog({
+    super.key,
+    required this.students,
+    required this.courses,
+    required this.prereqs,
+    required this.confirmed,
+  });
+  @override
+  State<BatchConfirmDialog> createState() => _BatchConfirmDialogState();
+}
+
+class _BatchConfirmDialogState extends State<BatchConfirmDialog> {
+  int step = 0;
+  int? year;
+  String? major;
+  bool lowOnly = false;
+  final Set<String> sel = {};
+  final List<String> order = [];
+  List<_BatchPlan> plans = [];
+
+  String nm(String c) =>
+      (widget.courses[c]?.name ?? '').isEmpty ? c : widget.courses[c]!.name;
+  int cr(String c) => widget.courses[c]?.cr ?? 0;
+  int limitOf(Student s) => s.gpa >= 3 ? 21 : 18;
+  bool eligible(Student s, String c) =>
+      s.rem.contains(c) && prereqBlock(widget.prereqs, s, c, widget.courses) == null;
+
+  List<Student> get filtered {
+    final l = widget.students.where((s) {
+      if (year != null && s.year != year) return false;
+      if (major != null && s.major != major) return false;
+      if (lowOnly && s.gpa >= 2) return false;
+      return true;
+    }).toList()
+      ..sort((a, b) => a.name.compareTo(b.name));
+    return l;
+  }
+
+  List<Student> get chosenStudents =>
+      widget.students.where((s) => sel.contains(s.id)).toList();
+
+  Map<String, int> get candidates {
+    final m = <String, int>{};
+    for (final s in chosenStudents) {
+      for (final c in s.rem) {
+        if (eligible(s, c)) m[c] = (m[c] ?? 0) + 1;
+      }
+    }
+    return m;
+  }
+
+  void buildPlans() {
+    final out = <_BatchPlan>[];
+    for (final s in chosenStudents) {
+      final take = <String>[];
+      final notes = <String>[];
+      var h = 0;
+      final lim = limitOf(s);
+      for (final c in order) {
+        if (!s.rem.contains(c)) {
+          notes.add('${nm(c)}: ليس ضمن المتبقي (منجز أو خارج الخطة)');
+          continue;
+        }
+        final why = prereqBlock(widget.prereqs, s, c, widget.courses);
+        if (why != null) {
+          notes.add('${nm(c)}: $why');
+          continue;
+        }
+        if (h + cr(c) > lim) {
+          notes.add('${nm(c)}: يتجاوز حد $lim ساعة');
+          continue;
+        }
+        take.add(c);
+        h += cr(c);
+      }
+      out.add(_BatchPlan(s, take, notes, h));
+    }
+    plans = out;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context);
+    final cs = t.colorScheme;
+    final list = filtered;
+    final years = (widget.students.map((s) => s.year).toSet().toList()..sort());
+    final majors = (widget.students.map((s) => s.major).toSet().toList()..sort());
+    Widget body;
+    List<Widget> actions;
+    String title;
+    if (step == 0) {
+      title = 'تأكيد جماعي - 1/3: اختر الطلاب';
+      body = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Wrap(spacing: 10, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
+          DropdownButton<int?>(
+            value: year,
+            hint: const Text('السنة'),
+            items: [
+              const DropdownMenuItem<int?>(value: null, child: Text('كل السنوات')),
+              for (final y in years) DropdownMenuItem<int?>(value: y, child: Text('السنة $y')),
+            ],
+            onChanged: (v) => setState(() => year = v),
+          ),
+          DropdownButton<String?>(
+            value: major,
+            hint: const Text('الاختصاص'),
+            items: [
+              const DropdownMenuItem<String?>(value: null, child: Text('كل الاختصاصات')),
+              for (final m in majors)
+                DropdownMenuItem<String?>(value: m, child: Text(m.isEmpty ? '—' : m)),
+            ],
+            onChanged: (v) => setState(() => major = v),
+          ),
+          FilterChip(
+            label: const Text('المعدل أقل من 2'),
+            selected: lowOnly,
+            onSelected: (v) => setState(() => lowOnly = v),
+          ),
+        ]),
+        Row(children: [
+          TextButton(
+              onPressed: () => setState(() => sel.addAll(list.map((s) => s.id))),
+              child: Text('تحديد المعروضين (${list.length})')),
+          TextButton(onPressed: () => setState(sel.clear), child: const Text('إلغاء التحديد')),
+          const Spacer(),
+          Text('المحدد: ${sel.length}'),
+        ]),
+        const Divider(height: 1),
+        Expanded(
+          child: ListView(children: [
+            for (final s in list)
+              CheckboxListTile(
+                dense: true,
+                value: sel.contains(s.id),
+                onChanged: (v) => setState(() {
+                  if (v == true) {
+                    sel.add(s.id);
+                  } else {
+                    sel.remove(s.id);
+                  }
+                }),
+                title: nameWithGpa(s),
+                subtitle: Text(
+                    '${s.id} • سنة ${s.year}${widget.confirmed.containsKey(s.id) ? ' • مؤكد سابقًا (سيُحدَّث)' : ''}'),
+                controlAffinity: ListTileControlAffinity.leading,
+              ),
+          ]),
+        ),
+      ]);
+      actions = [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('إلغاء')),
+        FilledButton(
+            onPressed: sel.isEmpty ? null : () => setState(() => step = 1),
+            child: const Text('التالي')),
+      ];
+    } else if (step == 1) {
+      title = 'تأكيد جماعي - 2/3: اختر المقررات';
+      final cand = candidates;
+      final codes = cand.keys.toList()
+        ..sort((a, b) {
+          final c = cand[b]!.compareTo(cand[a]!);
+          return c != 0 ? c : a.compareTo(b);
+        });
+      var h = 0;
+      for (final c in order) {
+        h += cr(c);
+      }
+      body = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Text(
+            'المقررات المتاحة لطلاب المجموعة (${sel.length} طالب). المختار: ${order.length} مقرر، $h ساعة. المقرر الذي لا ينطبق على طالب يُتخطى له، وحد الساعات (18 أو 21) يُراعى لكل طالب.',
+            style: t.textTheme.bodySmall?.copyWith(color: cs.outline)),
+        const SizedBox(height: 6),
+        Expanded(
+          child: ListView(children: [
+            for (final c in codes)
+              CheckboxListTile(
+                dense: true,
+                value: order.contains(c),
+                onChanged: (v) => setState(() {
+                  if (v == true) {
+                    order.add(c);
+                  } else {
+                    order.remove(c);
+                  }
+                }),
+                title: Text(nm(c),
+                    style: courseColor(c) == null ? null : TextStyle(color: courseColor(c))),
+                subtitle: Text('$c • ${cr(c)} ساعات • ينطبق على ${cand[c]} من ${sel.length}'),
+                controlAffinity: ListTileControlAffinity.leading,
+              ),
+            if (codes.isEmpty)
+              const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Text('لا توجد مقررات متاحة لهؤلاء الطلاب.')),
+          ]),
+        ),
+      ]);
+      actions = [
+        TextButton(onPressed: () => setState(() => step = 0), child: const Text('رجوع')),
+        FilledButton(
+            onPressed: order.isEmpty
+                ? null
+                : () => setState(() {
+                      buildPlans();
+                      step = 2;
+                    }),
+            child: const Text('معاينة')),
+      ];
+    } else {
+      title = 'تأكيد جماعي - 3/3: التقرير';
+      final ok = plans.where((p) => p.take.isNotEmpty).toList();
+      body = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Text('سيُثبَّت جدول ${ok.length} من ${plans.length} طالب. راجع ما تُخطّي ثم أكّد.',
+            style: t.textTheme.titleSmall),
+        const SizedBox(height: 6),
+        Expanded(
+          child: ListView(children: [
+            for (final p in plans)
+              Card(
+                child: ExpansionTile(
+                  initiallyExpanded: p.notes.isNotEmpty || p.take.isEmpty,
+                  title: Text(p.s.name),
+                  subtitle: Text(p.take.isEmpty
+                      ? 'لن يُثبَّت له شيء'
+                      : 'سيُثبَّت ${p.take.length} مقرر (${p.hours} ساعة)${widget.confirmed.containsKey(p.s.id) ? ' • يستبدل التأكيد السابق' : ''}'),
+                  children: [
+                    for (final c in p.take)
+                      ListTile(dense: true, leading: const Icon(Icons.check, size: 18), title: Text(nm(c))),
+                    for (final n in p.notes)
+                      ListTile(
+                          dense: true,
+                          leading: Icon(Icons.block, size: 18, color: cs.error),
+                          title: Text(n, style: TextStyle(color: cs.error))),
+                  ],
+                ),
+              ),
+          ]),
+        ),
+      ]);
+      actions = [
+        TextButton(onPressed: () => setState(() => step = 1), child: const Text('رجوع')),
+        FilledButton(
+            onPressed: ok.isEmpty
+                ? null
+                : () => Navigator.pop(context, <String, List<String>>{
+                      for (final p in ok) p.s.id: p.take,
+                    }),
+            child: Text('تأكيد الكل (${ok.length} طالب)')),
+      ];
+    }
+    return AlertDialog(
+      title: Text(title),
+      content: SizedBox(width: 760, height: 520, child: body),
+      actions: actions,
     );
   }
 }
