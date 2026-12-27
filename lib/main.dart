@@ -48,10 +48,11 @@ const List<ExtraCourse> universalCourses = [
   ExtraCourse('ECOU1002', 'البيئة و الاستدامة', 2),
   ExtraCourse('MNGB1001', 'مبادئ الإدارة', 2),
   ExtraCourse('SHIU1001', 'سوريا الطبيعية', 2),
-  ExtraCourse('STAU1011', 'أنشطة طلابية 1( رياضة-رسم-موسيقا)', 2),
-  ExtraCourse('STAU1012', 'أنشطة طلابية 2(رياضة-رسم-موسيقا)', 2),
 ];
 final Set<String> universalCodes = {for (final e in universalCourses) e.code};
+// طلاب ليس لديهم ساعات مسجلة (0) يظهرون بلون مختلف
+const Color zeroRegColor = Color(0xFF8E24AA);
+Color? regColor(Student s) => s.reg == 0 ? zeroRegColor : null;
 const Color universalColor = Color(0xFF1E88E5);
 Color? courseColor(String c) =>
     universalCodes.contains(c) ? universalColor : (itExtraCodes.contains(c) ? extraColor : null);
@@ -2593,8 +2594,11 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                             child: Text(s.name.isEmpty ? '(بدون اسم)' : s.name,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontWeight: FontWeight.w500)),
+                                style: TextStyle(
+                                    fontWeight: s.reg == 0 ? FontWeight.w700 : FontWeight.w500,
+                                    color: regColor(s))),
                           ),
+                          if (s.reg == 0) const Tooltip(message: '0 ساعة مسجلة', child: Icon(Icons.hourglass_empty, size: 16, color: zeroRegColor)),
                           if (isGrad(s)) gradBadge(),
                         ]),
                       ),
@@ -3690,7 +3694,12 @@ class _StudentSearchState extends State<StudentSearch> {
                 leading: Text(x.id, style: const TextStyle(fontWeight: FontWeight.w600)),
                 title: widget.showGpa
                     ? nameWithGpa(x)
-                    : Text(x.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    : Text(x.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: x.reg == 0
+                            ? const TextStyle(color: zeroRegColor, fontWeight: FontWeight.w700)
+                            : null),
                 trailing: isGrad(x) ? gradBadge() : null,
                 onTap: () => widget.onSelect(x.id),
               );
@@ -3739,8 +3748,8 @@ Widget nameWithGpa(Student x) {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: low
-                ? const TextStyle(color: Color(0xFFD50000), fontWeight: FontWeight.w700)
-                : null),
+                ? TextStyle(color: x.reg == 0 ? zeroRegColor : const Color(0xFFD50000), fontWeight: FontWeight.w700)
+                : (x.reg == 0 ? const TextStyle(color: zeroRegColor, fontWeight: FontWeight.w700) : null)),
       ),
     ),
     const SizedBox(width: 10),
@@ -3772,7 +3781,15 @@ Widget studentCard(ThemeData t, Student s, {bool showGpa = false}) => Card(
         padding: const EdgeInsets.all(16),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Row(children: [
-            Flexible(child: Text(s.name, style: t.textTheme.titleLarge)),
+            Flexible(
+                child: Text(s.name,
+                    style: t.textTheme.titleLarge?.copyWith(color: regColor(s)))),
+            if (s.reg == 0) ...[
+              const SizedBox(width: 10),
+              const Chip(
+                  label: Text('0 ساعة مسجلة', style: TextStyle(color: zeroRegColor)),
+                  visualDensity: VisualDensity.compact),
+            ],
             if (isGrad(s)) ...[const SizedBox(width: 12), gradBadge()],
           ]),
           Text('${s.id}  •  ${s.major}  •  السنة ${s.year}',
