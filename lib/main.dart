@@ -43,17 +43,13 @@ const List<ExtraCourse> itExtraCourses = [
 // مقررات عامة تُضاف كمتبقية لكل الطلاب مهما كان اختصاصهم (تظهر بالأزرق)
 // الاسم والساعات من الملف إن وُجدت فيه، وإلا فهذه القيم
 const List<ExtraCourse> universalCourses = [
-  ExtraCourse('ENGU10PI', 'اللغة الانكليزية 1', 2),
-  ExtraCourse('ENGU10IL', 'اللغة الانكليزية 2', 2),
-  ExtraCourse('ARBU1001', 'ARBU1001', 2),
-  ExtraCourse('RESU3001', 'مبادئ البحث العلمي', 2),
   ExtraCourse('PSYU1001', 'علم النفس', 2),
-  ExtraCourse('CONU1001', 'CONU1001', 2),
-  ExtraCourse('ECOU1002', 'ECOU1002', 2),
-  ExtraCourse('MNGB1001', 'MNGB1001', 2),
+  ExtraCourse('CONU1001', 'قضايا معاصرة', 2),
+  ExtraCourse('ECOU1002', 'البيئة و الاستدامة', 2),
+  ExtraCourse('MNGB1001', 'مبادئ الإدارة', 2),
   ExtraCourse('SHIU1001', 'سوريا الطبيعية', 2),
-  ExtraCourse('STAU1011', 'أنشطة طلابية 1', 2),
-  ExtraCourse('STAU1012', 'أنشطة طلابية 2', 2),
+  ExtraCourse('STAU1011', 'أنشطة طلابية 1( رياضة-رسم-موسيقا)', 2),
+  ExtraCourse('STAU1012', 'أنشطة طلابية 2(رياضة-رسم-موسيقا)', 2),
 ];
 final Set<String> universalCodes = {for (final e in universalCourses) e.code};
 const Color universalColor = Color(0xFF1E88E5);
@@ -70,8 +66,12 @@ bool isItMajor(String m) => RegExp(r'\bIT\b').hasMatch(m);
 // prev: آخر قيم وضعها الموظف لهذه المقررات (طالب -> مقرر -> متبقٍ؟) فتُحفظ كما هي.
 void addItExtras(Map<String, Student> st, Map<String, Course> cr,
     [Map<String, Map<String, bool>>? prev]) {
-  for (final e in [...itExtraCourses, ...universalCourses]) {
+  for (final e in itExtraCourses) {
     cr.putIfAbsent(e.code, () => Course(e.name, e.cr));
+  }
+  // المقررات العامة: الاسم كما حددته، والساعات من الملف إن وُجدت
+  for (final e in universalCourses) {
+    cr[e.code] = Course(e.name, cr[e.code]?.cr ?? e.cr);
   }
   for (final x in st.values) {
     for (final e in universalCourses) {
@@ -1059,7 +1059,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     };
     final id = store!.insertFile(name);
     addItExtras(st, cr, store!.loadExtraState());
-    store!.setSetting('extras2_$id', '1');
+    store!.setSetting('extras3_$id', '1');
     store!.saveData(id, st, cr, {});
     store!.setActive(id);
     if (prevSel != null && prevSel.isNotEmpty) {
@@ -1085,9 +1085,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     if (s == null) return;
     if (saveT != null) flush();
     final d = s.loadData(id);
-    if (s.getSetting('extras2_$id') == null) {
+    if (s.getSetting('extras3_$id') == null) {
       addItExtras(d.students, d.courses, s.loadExtraState());
-      s.setSetting('extras2_$id', '1');
+      s.setSetting('extras3_$id', '1');
       s.saveData(id, d.students, d.courses, d.custom);
     }
     s.setActive(id);
@@ -1771,7 +1771,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     };
     final name = (m['name'] ?? fallbackName) as String;
     final id = st.insertFile(name);
-    st.setSetting('extras2_$id', '1');
+    st.setSetting('extras3_$id', '1');
     st.saveData(id, stu, cr, cust);
     if (sel.isNotEmpty) st.saveSelection(id, sel);
     st.saveConfirmed(id, conf);
